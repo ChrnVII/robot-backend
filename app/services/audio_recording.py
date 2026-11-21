@@ -4,10 +4,13 @@
 （`silence = b"\\x00\\x00" * ...`），只为让产物时长对得上目标时长，并不碰麦克风；
 而且它只能从会话内部启动，要求先有 mission 定义并独占会话槽位。手动采集不该被这些绑住。
 
-真正复用的是底层：`SoundDeviceAudioProvider.capture_stream()`（sounddevice / PortAudio，
+真正复用的是底层：`AudioCaptureProvider.capture_stream()`（sounddevice / PortAudio，
 按设备名子串匹配 ALSA 输入）+ `ContinuousWavWriter`（写标准 WAV）。
 设备与采样参数取自 `configs/hardware.yaml` 的 `devices.audio`——那组值是按真机实测冻结的
 （ATR USB 麦 / 44.1kHz / 单声道 / 增益 +16dB），不在这里再写一份常量。
+
+采集实现放在 `app.common.audio_capture`：本模块属于 `app.services`，分层约束禁止它
+import `app.robot_core`，所以底层实现不能留在 robot_core.sensing 里。
 
 落盘位置由调用方指定，且**只允许 `data/cams/` 下的任务目录**：
 这样音频与视频同处一个任务目录，前端一个路径就能看到全部产物，云端同步也一次带走。
@@ -25,13 +28,9 @@ from typing import Any, Callable
 
 import yaml
 
+from app.common.audio_capture import AudioCaptureError, AudioCaptureProvider, AudioSettings
 from app.common.audio_writers import ContinuousWavWriter
 from app.common.exceptions import AppError
-from app.robot_core.sensing.audio import (
-    AudioCaptureError,
-    AudioSettings,
-    SoundDeviceAudioProvider,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +107,7 @@ class AudioRecordingService:
         provider_factory: Callable[[AudioSettings], Any] | None = None,
     ) -> None:
         self._config_path = config_path
-        self._provider_factory = provider_factory or (lambda settings: SoundDeviceAudioProvider(settings))
+        self._provider_factory = provider_factory or (lambda settings: AudioCaptureProvider(settings))
         self._lock = threading.Lock()
         self._state: dict[str, Any] | None = None
         self._thread: threading.Thread | None = None
