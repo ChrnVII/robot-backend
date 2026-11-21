@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field
 # 注意：pydantic 的 pattern 默认是「搜索」语义，等价旧 Java .matches() 需要加锚点
 CameraId = Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]{1,64}$")]
 RunId = Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]{1,128}$")]
+# 能力名与配置里的 models.<id>.capability 一致；不传则由后端用 models.default_capability。
+Capability = Annotated[str, Field(pattern=r"^[A-Za-z0-9._-]{1,64}$")]
 
 
 class StartInspectionRequest(BaseModel):
@@ -19,6 +21,7 @@ class StartInspectionRequest(BaseModel):
     durationSeconds: float = Field(default=0.0, ge=0.0)
     cameraIds: list[CameraId] = Field(default_factory=list, max_length=8)
     pipeline: Literal["inference", "passthrough"] = "inference"
+    capability: Capability | None = None
 
 
 class StartVideoStreamRequest(BaseModel):

@@ -259,6 +259,8 @@ sync:
 models:
   package_root: ../model_library/packages
   allow_test_adapter: false
+  # 任务/前端不指定能力时的默认模型。改这块等于换「智能检测」默认跑哪个模型。
+  default_capability: heat_stress_detection
   heat_stress:
     enabled: true
     path: ../models/hs_detect/weights/best.pt
@@ -269,6 +271,22 @@ models:
     imgsz: 640
     conf: 0.25
     iou: 0.7
+    display_name: 热应激检测
+  # 鸡头检测（YOLO11n，单类 head）。权重不进 git，部署时单独拷贝并核对 sha256。
+  chicken_head:
+    enabled: true
+    capability: chicken_head_detection
+    display_name: 鸡头检测
+    path: ../models/chicken_head/weights/ChicHead-n-best.pt
+    sha256: 2280537E83FA795C10C46EB9422AE93BDD1B493464067AA6E803C167DFE20C60
+    device: ${MODEL_DEVICE:-cpu}
+    cpu_threads: 4
+    imgsz: 640
+    # 单类小目标，先比热应激高一点压误检；现场按漏检/误检再调。
+    conf: 0.3
+    iou: 0.7
+    format: pt
+    labels: {0: head}
 legacy_compat:
   enabled: true
   config: ../config.json

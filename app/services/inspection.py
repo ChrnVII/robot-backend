@@ -63,6 +63,8 @@ class InspectionService:
             "task_name": request.taskName,
             "duration_seconds": request.durationSeconds,
         }
+        if request.capability:
+            value["capability"] = request.capability
         if request.taskRunId is not None:
             value["task_run_id"] = request.taskRunId
         if request.cameraIds:

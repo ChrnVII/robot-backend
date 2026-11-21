@@ -20,3 +20,4 @@ logs/
 # 参考材料与模型权重（不进 git，部署时单独同步）
 old_project/
 *.pt
+*.onnx

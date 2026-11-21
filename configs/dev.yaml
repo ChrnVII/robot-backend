@@ -110,6 +110,7 @@ sync:
 models:
   package_root: ../model_library/packages
   allow_test_adapter: true
+  default_capability: heat_stress_detection
   heat_stress:
     enabled: false
     path: ../models/hs_detect/weights/best.pt
@@ -118,6 +119,20 @@ models:
     imgsz: 640
     conf: 0.25
     iou: 0.7
+  # 本机开发默认不启用：权重不在 git 里，没拷模型时启用了只会让进程报错。
+  chicken_head:
+    enabled: false
+    capability: chicken_head_detection
+    display_name: 鸡头检测
+    path: ../models/chicken_head/weights/ChicHead-n-best.pt
+    sha256: 2280537E83FA795C10C46EB9422AE93BDD1B493464067AA6E803C167DFE20C60
+    device: cpu
+    cpu_threads: 4
+    imgsz: 640
+    conf: 0.3
+    iou: 0.7
+    format: pt
+    labels: {0: head}
 legacy_compat:
   enabled: true
   config: ../config.json

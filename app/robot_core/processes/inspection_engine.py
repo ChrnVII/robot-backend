@@ -13,7 +13,7 @@ from app.common.cameras import ptz_camera_id
 from app.robot_core.common.config import PlatformConfig, load_config
 from app.robot_core.common import new_id
 from app.robot_core.contracts import InferenceRequest
-from app.robot_core.inference import InferenceRuntime, build_configured_adapters
+from app.robot_core.inference import InferenceRuntime, build_configured_adapters, default_capability
 from app.robot_core.inspection.output import InspectionOutput
 from app.robot_core.inspection.paths import camera_video_path, task_directory
 from app.video.pipeline import CameraBroadcaster, FrameSlot
@@ -236,11 +236,42 @@ def _predict(runtime, requests, stop_event):
     return responses
 
 
+def _require_capability(runtime, capability):
+    """启动前确认这个能力真的装载且可用，错误要能直接说清是哪一步没成。
+
+    - 注入的运行时若没有 ``adapters``（单测里的假运行时），跳过校验并原样返回；
+    - 只有测试替身（simulated/开发环境）时，保留旧行为：降级到替身能力跑完任务，
+      只打 warning，否则本地一开「智能检测」就直接失败；
+    - 生产环境能力没装载/没就绪，直接报错，不静默跑成 0 检出。
+    """
+    adapters = getattr(runtime, 'adapters', None)
+    if adapters is None:
+        return capability
+    adapter = adapters.get(capability)
+    if adapter is None:
+        from app.robot_core.inference import TestModelAdapter
+
+        if len(adapters) == 1:
+            fallback = next(iter(adapters))
+            if isinstance(adapters[fallback], TestModelAdapter):
+                logger.warning("未装载模型能力 %s，开发环境降级到测试替身 %s", capability, fallback)
+                return fallback
+        available = '、'.join(sorted(adapters)) or '无'
+        raise RuntimeError(f'模型能力未启用：{capability}（已装载：{available}）')
+    health = adapter.health() if hasattr(adapter, 'health') else 'ok'
+    if health != 'ok':
+        detail = runtime.load_error(capability) if hasattr(runtime, 'load_error') else None
+        raise RuntimeError(f'模型未就绪：{capability}（{detail or "加载失败"}）')
+    return capability
+
+
 def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline='inference',
-        stop_event=None, status_callback=None, camera_ids=None,
+        capability=None, stop_event=None, status_callback=None, camera_ids=None,
         inference_runtime=None, output_directory=None, preview=None, task_name='巡检'):
     if pipeline not in {'inference', 'passthrough'}:
         raise ValueError('pipeline must be inference or passthrough')
+    # 任务没指定能力时用配置里的默认能力；两者都没有才回落历史默认，保持旧调用可用。
+    capability = str(capability or default_capability(config) or 'heat_stress_detection').strip()
     cameras = _camera_config(config, mode, camera_ids)
     settings = inspection_settings(config)
     # 检测频率随路数分档：路越多，单路检测频率越低，总推理量保持恒定。
@@ -251,7 +282,8 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     directory.mkdir(parents=True, exist_ok=True)
     stop = threading.Event()
     started = time.monotonic()
-    status = dict(task_run_id=task_run_id, task_name=task_name, mode=mode, pipeline=pipeline, state='starting',
+    status = dict(task_run_id=task_run_id, task_name=task_name, mode=mode, pipeline=pipeline,
+                  capability=capability, state='starting',
                   processed=0, positive=0, camera_ids=list(cameras), camera_count=len(cameras),
                   output_dir=str(directory), started_at=time.time(), camera_errors={})
     # camera_waiting 与 camera_errors 分开：前者只是"还没收到数据"，后者才是真实故障。
@@ -319,7 +351,11 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     try:
         if pipeline == 'inference' and own_runtime:
             runtime = InferenceRuntime(build_configured_adapters(config))
-            runtime.start()
+            # 容错启动：某个模型权重缺失/哈希不符只让该能力不可用，其余模型照常服务。
+            runtime.start(tolerant=True)
+        if pipeline == 'inference':
+            capability = _require_capability(runtime, capability)
+            status['capability'] = capability
         started = time.monotonic()
         startup_deadline = started + settings['camera_startup_timeout_seconds']
         for key in cameras:
@@ -443,7 +479,7 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                 batch.append((key, image, timing, pts))
 
             if batch:
-                requests = [InferenceRequest(capability='heat_stress_detection',
+                requests = [InferenceRequest(capability=capability,
                                              asset_id=f'{key}-{counts[key]}', task_run_id=task_run_id,
                                              context={'image': image})
                             for key, image, _, _ in batch] if pipeline == 'inference' else []
@@ -562,9 +598,10 @@ def main():
     parser.add_argument('--config')
     parser.add_argument('--mode', default='single')
     parser.add_argument('--camera-ids', nargs='+')
+    parser.add_argument('--capability', help='检测能力名，缺省用 models.default_capability')
     parser.add_argument('--duration-seconds', type=float, default=0)
     args = parser.parse_args()
-    run(load_config(args.config), mode=args.mode, camera_ids=args.camera_ids,
+    run(load_config(args.config), mode=args.mode, camera_ids=args.camera_ids, capability=args.capability,
         task_run_id=new_id('inspection'), duration_seconds=args.duration_seconds)
 
 

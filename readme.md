@@ -159,7 +159,28 @@ DSN：后端 `ROBOT_DATABASE_URL`；控制、感知、同步分别支持
 
 ## 模型与推理
 
-`configs/hardware.yaml` 指向 `models/hs_detect/weights/best.pt`（sha256 锁定于配置）。
+`configs/*.yaml` 的 `models` 段是一张**模型表**：每个条目一个模型，`enabled` 控制是否装载，
+`default_capability` 决定任务不指定能力时用哪个。装配层按表遍历，加模型只改 YAML、不改代码。
+
+`configs/hardware.yaml` 当前装载两个：
+
+| 模型 | 能力名 | 权重（不在 git） | 输入 | 类别 |
+| --- | --- | --- | --- | --- |
+| `heat_stress` | `heat_stress_detection` | `models/hs_detect/weights/best.pt` | 640 | 热应激 |
+| `chicken_head` | `chicken_head_detection` | `models/chicken_head/weights/ChicHead-n-best.pt` | 640 | `head` |
+
+- 权重不进仓库（`*.pt` / `*.onnx` 均已忽略）。部署时单独拷贝，`sha256` 与配置一致才会装载。
+- **单个模型失败不拖垮整机**：权重缺失、哈希不符、格式写错只让该能力不可用，其余模型照常服务。
+  `inference-worker --check` 输出里的 `models` / `readyCapabilities` / `failedModels` 会如实列出；
+  `/health` 的 `state` 会变成 `degraded`。
+- 任务按能力选模型：`POST /inspections` 传 `capability`，不传则用 `default_capability`。
+  前端「智能检测」「手动采集」的模型下拉读 `GET /api/v1/config?configType=inspection` 的 `models`。
+- 能力确实没装载时，任务在启动阶段就失败并给出「模型能力未启用：xxx（已装载：…）」，
+  不会跑成 0 检出。唯一例外是只装了测试替身的模拟环境，会降级到替身跑完（保留旧行为）。
+- 格式：当前都是 `.pt`（torch + ultralytics）。`format: onnx` 已预留，切换只需改
+  `path` + `sha256` + `format: onnx` 并安装 `onnxruntime`，前端与数据库不用动。
+- 多模型共用进程级 torch 线程池：各模型的 `cpu_threads` **建议保持一致**，否则每次推理
+  会互相覆盖线程数（配置里现在都是 4；上限仍是「逻辑核数 - 2」）。
 
 ## 部署
 

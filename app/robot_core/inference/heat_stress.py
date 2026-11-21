@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import logging
-import time
 import os
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -16,16 +16,44 @@ logger = logging.getLogger(__name__)
 MAX_BATCH_SIZE = 8
 
 
-class HeatStressAdapter:
-    """Versioned adapter for the heat-stress detection model."""
+class YoloDetectionAdapter:
+    """Ultralytics YOLO 检测适配器（.pt / .onnx 均可）。
 
-    capability = "heat_stress_detection"
+    一个实例只服务**一个**能力：``capability`` 与 ``model_id`` 由配置传入，不写死在类上，
+    这样多个模型可以同时常驻，各自上报自己的版本与哈希。
+    输出结构固定为 ``object-detection.v1``：``{detections: [...], count_by_label: {...}}``。
+    """
 
-    def __init__(self, package: ModelPackage | str | Path, *, media_root: str | Path | None = None, device: str = "cpu", imgsz: int = 640, conf: float = 0.25, iou: float = 0.7, cpu_threads: int = 4, expected_sha256: str | None = None) -> None:
-        self.package = package if isinstance(package, ModelPackage) else ModelPackage.from_artifact(package, model_id="heat_stress", result_schema="object-detection.v1")
+    DEFAULT_MODEL_ID = "heat_stress"
+
+    def __init__(
+        self,
+        package: ModelPackage | str | Path,
+        *,
+        model_id: str | None = None,
+        capability: str | None = None,
+        display_name: str | None = None,
+        media_root: str | Path | None = None,
+        device: str = "cpu",
+        imgsz: int = 640,
+        conf: float = 0.25,
+        iou: float = 0.7,
+        cpu_threads: int = 4,
+        expected_sha256: str | None = None,
+        labels: Mapping[int | str, str] | None = None,
+    ) -> None:
+        if isinstance(package, ModelPackage):
+            self.package = package
+        else:
+            self.package = ModelPackage.from_artifact(
+                package, model_id=model_id or self.DEFAULT_MODEL_ID,
+                result_schema="object-detection.v1",
+            )
         if expected_sha256 and self.package.sha256.lower() != expected_sha256.lower():
-            raise ValueError("heat-stress model SHA-256 mismatch")
-        self.model_id = self.package.model_id
+            raise ValueError(f"{model_id or self.package.model_id} 模型 SHA-256 与配置不一致")
+        self.model_id = model_id or self.package.model_id
+        self.capability = capability or f"{self.model_id}_detection"
+        self.display_name = display_name or self.model_id
         self.model_version = self.package.version
         self.result_schema = self.package.result_schema
         self.model_sha256 = self.package.sha256
@@ -34,15 +62,19 @@ class HeatStressAdapter:
         self.media_root = Path(media_root).expanduser().resolve() if media_root else None
         self.device, self.imgsz, self.conf, self.iou = device, int(imgsz), float(conf), float(iou)
         if isinstance(cpu_threads, bool) or not isinstance(cpu_threads, int) or not 1 <= cpu_threads <= 64:
-            raise ValueError('models.heat_stress.cpu_threads must be an integer between 1 and 64')
+            raise ValueError(f'models.{self.model_id}.cpu_threads must be an integer between 1 and 64')
         available = getattr(os, 'process_cpu_count', os.cpu_count)() or 1
         self.cpu_threads = min(cpu_threads, max(1, available - 2))
+        # 类别名兜底：onnx 若丢了 metadata，用配置里的 labels 顶着，避免前端显示 class_0。
+        self.labels: dict[int, str] = {
+            int(key): str(value) for key, value in dict(labels or {}).items()
+        }
         self.model: Any = None
         self.names: Mapping[int, str] = {}
 
     def load(self) -> None:
         if not self.model_path.is_file():
-            raise FileNotFoundError(f"heat-stress model not found: {self.model_path}")
+            raise FileNotFoundError(f"{self.display_name}模型不存在：{self.model_path}")
         # 设备自检放在建模型之前：配置成 GPU 而本机没有 CUDA 时直接失败，
         # 而不是静默改用 CPU 运行（现场只能从检测帧率上间接发现）。
         self._require_device()
@@ -55,12 +87,18 @@ class HeatStressAdapter:
             self._configure_cpu_threads()
             # AutoBackend can reset torch's pool during setup; reapply before prediction.
             self.model.add_callback('on_predict_start', self._configure_cpu_threads)
-        logger.info("热应激检测模型就绪：path=%s device=%s imgsz=%s", self.model_path, self.device, self.imgsz)
-        self.names = {int(key): str(value) for key, value in dict(getattr(self.model, "names", {})).items()}
+        names = {int(key): str(value) for key, value in dict(getattr(self.model, "names", {}) or {}).items()}
+        names.update(self.labels)
+        self.names = names
+        logger.info(
+            "%s模型就绪：id=%s capability=%s path=%s device=%s imgsz=%s labels=%s",
+            self.display_name, self.model_id, self.capability, self.model_path,
+            self.device, self.imgsz, dict(names),
+        )
 
     def warmup(self) -> None:
         if self.model is None:
-            raise RuntimeError("heat-stress model is not loaded")
+            raise RuntimeError(f"{self.display_name}模型未加载")
         try:
             import numpy as np
         except ImportError as error:
@@ -129,8 +167,9 @@ class HeatStressAdapter:
     def _unhealthy(self, request: InferenceRequest) -> InferenceResponse:
         return InferenceResponse(request.request_id, request.capability, "model_unhealthy",
                                  self.model_version, error_stage="load",
-                                 suggested_action="load heat-stress model", trace_id=request.trace_id,
-                                 model_id=self.model_id, model_sha256=self.model_sha256)
+                                 suggested_action=f"load {self.model_id} model",
+                                 trace_id=request.trace_id, model_id=self.model_id,
+                                 model_sha256=self.model_sha256)
 
     def _invalid(self, request: InferenceRequest, error: BaseException) -> InferenceResponse:
         return InferenceResponse(request.request_id, request.capability, "invalid_input",
@@ -157,11 +196,11 @@ class HeatStressAdapter:
         try:
             import torch
         except ImportError as error:
-            raise RuntimeError(f"models.heat_stress.device={self.device} 需要 torch，当前环境未安装") from error
+            raise RuntimeError(f"models.{self.model_id}.device={self.device} 需要 torch，当前环境未安装") from error
         if device.startswith("cuda") or device.isdigit():
             if not torch.cuda.is_available():
                 raise RuntimeError(
-                    f"MODEL_DEVICE=models.heat_stress.device={self.device} 要求 CUDA，"
+                    f"MODEL_DEVICE=models.{self.model_id}.device={self.device} 要求 CUDA，"
                     f"但 torch.cuda.is_available()=False（torch={getattr(torch, '__version__', 'unknown')}）。"
                     "请安装与显卡驱动匹配的 CUDA 版 torch，或把 device 设为 cpu。"
                 )
@@ -169,16 +208,16 @@ class HeatStressAdapter:
             available = torch.cuda.device_count()
             if index >= available:
                 raise RuntimeError(
-                    f"models.heat_stress.device={self.device} 超出本机可见 GPU 数量（{available} 块）"
+                    f"models.{self.model_id}.device={self.device} 超出本机可见 GPU 数量（{available} 块）"
                 )
-            logger.info("热应激检测使用 GPU：cuda:%d（可见 %d 块）", index, available)
+            logger.info("%s使用 GPU：cuda:%d（可见 %d 块）", self.display_name, index, available)
             return
         if device == "mps" and not getattr(getattr(torch, "backends", None), "mps", None):
-            raise RuntimeError("models.heat_stress.device=mps，但当前 torch 未提供 MPS 后端")
+            raise RuntimeError(f"models.{self.model_id}.device=mps，但当前 torch 未提供 MPS 后端")
 
     def _configure_cpu_threads(self, predictor=None) -> None:
-        import torch
         import cv2
+        import torch
         if torch.get_num_threads() != self.cpu_threads:
             torch.set_num_threads(self.cpu_threads)
         if cv2.getNumThreads() != 1:
@@ -247,6 +286,22 @@ class HeatStressAdapter:
         if not resolved.is_file():
             raise FileNotFoundError(f"media asset not found: {request.asset_id}")
         return resolved
+
+
+class HeatStressAdapter(YoloDetectionAdapter):
+    """热应激检测（历史入口，保留以兼容既有调用与测试）。
+
+    行为等价于 ``YoloDetectionAdapter(model_id='heat_stress',
+    capability='heat_stress_detection')``；新模型请直接用 ``YoloDetectionAdapter``。
+    """
+
+    capability = "heat_stress_detection"
+
+    def __init__(self, package: ModelPackage | str | Path, **kwargs: Any) -> None:
+        kwargs.setdefault("model_id", "heat_stress")
+        kwargs.setdefault("capability", "heat_stress_detection")
+        kwargs.setdefault("display_name", "热应激检测")
+        super().__init__(package, **kwargs)
 
 
 def annotate_detections(image: Any, result: Mapping[str, Any]) -> Any:

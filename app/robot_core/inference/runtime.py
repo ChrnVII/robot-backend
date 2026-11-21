@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from collections import OrderedDict
 from dataclasses import replace
@@ -8,6 +9,8 @@ from typing import Dict, Protocol, Sequence
 
 from app.robot_core.common import parse_utc, utc_now
 from app.robot_core.contracts import InferenceRequest, InferenceResponse
+
+logger = logging.getLogger(__name__)
 
 
 class ModelAdapter(Protocol):
@@ -56,11 +59,32 @@ class InferenceRuntime:
         self.idempotency_cache_size = max(1, int(idempotency_cache_size))
         self._lock = RLock()
         self._responses: OrderedDict[str, tuple[tuple[str, ...], InferenceResponse]] = OrderedDict()
+        self._load_errors: Dict[str, str] = {}
 
-    def start(self) -> None:
-        for adapter in self.adapters.values():
-            adapter.load()
-            adapter.warmup()
+    def start(self, *, tolerant: bool = False) -> None:
+        """加载并预热全部适配器。
+
+        ``tolerant=True`` 时单个模型失败不抛异常，只记录下来（``load_error``），
+        其余能力照常可用——现场权重没拷齐时，别让一个模型拖垮整台机器人。
+        调用方仍可用 ``ready_capabilities()`` / ``load_error()`` 判断真实可用性。
+        """
+        for capability, adapter in self.adapters.items():
+            try:
+                adapter.load()
+                adapter.warmup()
+            except Exception as error:  # noqa: BLE001 - 见 docstring
+                self._load_errors[capability] = str(error) or error.__class__.__name__
+                logger.exception("模型加载失败：capability=%s", capability)
+                if not tolerant:
+                    raise
+            else:
+                self._load_errors.pop(capability, None)
+
+    def load_error(self, capability: str) -> str | None:
+        return self._load_errors.get(capability)
+
+    def ready_capabilities(self) -> list[str]:
+        return [capability for capability, adapter in self.adapters.items() if adapter.health() == "ok"]
 
     def predict(self, request: InferenceRequest) -> InferenceResponse:
         with self._lock:

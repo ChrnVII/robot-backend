@@ -275,6 +275,10 @@ class InspectionRequestWire:
             pipeline = value.get("pipeline", "inference")
             if not isinstance(pipeline, str) or pipeline not in {"inference", "passthrough"}:
                 raise WireError("invalid pipeline")
+            capability = value.get("capability")
+            if capability is not None and (not isinstance(capability, str)
+                                           or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", capability)):
+                raise WireError("invalid capability")
             duration = value.get("duration_seconds", 0)
             if type(duration) not in {int, float} or not math.isfinite(duration) or duration < 0:
                 raise WireError("duration_seconds must be finite and non-negative")

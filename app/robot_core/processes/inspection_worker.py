@@ -34,7 +34,8 @@ class PerceptionWorker:
         if kwargs.get("pipeline") == "inference" and self.runtime is None:
             runtime = InferenceRuntime(build_configured_adapters(config))
             try:
-                runtime.start()
+                # 容错启动：坏掉的模型只让对应能力不可用，其它能力仍可出任务。
+                runtime.start(tolerant=True)
             except BaseException:
                 runtime.stop()
                 raise

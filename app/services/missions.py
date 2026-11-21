@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -90,6 +91,9 @@ def normalize_definition(body: dict[str, Any]) -> dict[str, Any]:
         raise ValidationFailed("采样率必须在 8000~192000 之间")
 
     infer = body.get("infer") or {}
+    capability = str(infer.get("capability") or "heat_stress_detection").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", capability):
+        raise ValidationFailed("推理能力名不合法（只允许字母、数字、. _ -）")
     return {
         "video": {"enabled": video_enabled, "cameras": cameras},
         "audio": {
@@ -104,7 +108,7 @@ def normalize_definition(body: dict[str, Any]) -> dict[str, Any]:
         "positionSource": str(body.get("positionSource") or "simulated"),
         "infer": {
             "enabled": _flag(infer.get("enabled"), False),
-            "capability": str(infer.get("capability") or "heat_stress_detection"),
+            "capability": capability,
         },
     }
 

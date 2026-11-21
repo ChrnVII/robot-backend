@@ -96,6 +96,13 @@ class InspectionService:
         pipeline = str(request.get("pipeline", "inference"))
         if pipeline not in self.PIPELINES:
             raise ValueError("pipeline must be inference or passthrough")
+        capability = request.get("capability")
+        if capability is not None:
+            capability = str(capability).strip()
+            if (not capability or len(capability) > 64
+                    or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+                           for char in capability)):
+                raise ValueError("invalid capability")
         task_run_id = str(request.get("task_run_id") or new_id("inspection"))
         self._validate_id(task_run_id, "task_run_id")
         with self._lock:
@@ -114,6 +121,7 @@ class InspectionService:
                 "output_dir": str(output_dir),
                 "mode": mode,
                 "pipeline": pipeline,
+                "capability": capability,
                 "state": "starting",
                 "processed": 0,
                 "positive": 0,
@@ -128,7 +136,7 @@ class InspectionService:
                 raise
             self._thread = threading.Thread(
                 target=self._run,
-                args=(task_run_id, mode, pipeline, duration_seconds, camera_ids),
+                args=(task_run_id, mode, pipeline, duration_seconds, camera_ids, capability),
                 daemon=True,
                 name=f"inspection-{task_run_id}",
             )
@@ -231,13 +239,14 @@ class InspectionService:
 
     def _run(
         self, task_run_id: str, mode: str, pipeline: str, duration_seconds: float,
-        camera_ids: tuple[str, ...],
+        camera_ids: tuple[str, ...], capability: str | None = None,
     ) -> None:
         try:
             result = self._run_function(
                 self.config,
                 mode=mode,
                 pipeline=pipeline,
+                capability=capability,
                 task_run_id=task_run_id,
                 duration_seconds=duration_seconds,
                 headless=True,

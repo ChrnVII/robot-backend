@@ -1,11 +1,15 @@
-from .heat_stress import HeatStressAdapter, annotate_detections
+from .heat_stress import HeatStressAdapter, YoloDetectionAdapter, annotate_detections
 from .client import InferenceServiceClient
 from .package import ModelPackage, ModelPackageError
-from .registry import ModelAdapterRegistry, build_configured_adapters
+from .registry import (
+    RESERVED_MODEL_KEYS, ModelAdapterRegistry, build_configured_adapters,
+    configured_model_settings, default_capability, model_catalog,
+)
 from .runtime import InferenceRuntime, ModelAdapter, TestModelAdapter
 
 __all__ = [
-    "HeatStressAdapter", "InferenceRuntime", "InferenceServiceClient", "ModelAdapter",
-    "ModelAdapterRegistry", "ModelPackage", "ModelPackageError", "TestModelAdapter",
-    "annotate_detections", "build_configured_adapters",
+    "HeatStressAdapter", "YoloDetectionAdapter", "InferenceRuntime", "InferenceServiceClient",
+    "ModelAdapter", "ModelAdapterRegistry", "ModelPackage", "ModelPackageError",
+    "RESERVED_MODEL_KEYS", "TestModelAdapter", "annotate_detections",
+    "build_configured_adapters", "configured_model_settings", "default_capability", "model_catalog",
 ]

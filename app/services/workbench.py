@@ -17,6 +17,7 @@ from app.common.clock import utc_now_iso
 from app.common.config import Settings
 from app.common.deployment import ConfigurationError, load_platform_values
 from app.common.exceptions import ValidationFailed
+from app.common.models import default_capability, model_catalog
 from app.db import crud
 from app.services.paging import filter_rows, paginate, parse_enabled, sort_rows
 
@@ -248,21 +249,28 @@ class WorkbenchService:
         return {**defaults, **stored}
 
     def inspection_config(self) -> dict[str, Any]:
+        models = self._model_catalog()
+        default_model = self._default_model(models)
+        values = self._platform_values()
         return {
             "environments": [
                 {"value": "simulated", "label": "simulated（默认）", "detail": "支持当前模拟程序运行"},
                 {"value": "hardware", "label": "hardware", "detail": "生产巡检环境"},
             ],
             "environment": self._settings.mode,
-            "modelPath": self._model_path(),
-            "modelDevice": self._model_device(),
-            "modelEnabled": bool(self._model_settings().get("enabled", False)),
+            # 模型清单（含未启用的）：前端「检测模型」下拉与运行环境页都读这一份。
+            "models": models,
+            # 与后端真实行为一致：优先报配置里的 default_capability，没配才用第一个已启用模型。
+            "defaultCapability": default_capability(values) or (default_model or {}).get("capability"),
+            # 兼容旧前端：单个模型的三个字段仍然保留，指向默认模型。
+            "modelPath": (default_model or {}).get("path") or self._model_path(),
+            "modelDevice": (default_model or {}).get("device") or self._model_device(),
+            "modelEnabled": bool((default_model or {}).get("enabled", False)),
             "configPath": "configs/inspection.yaml",
             "resultPath": "./data/cams",
         }
 
-    def _model_settings(self) -> dict[str, Any]:
-        """读平台 YAML 里 ``models.heat_stress`` 的配置；未配置或不可读时返回空。"""
+    def _platform_values(self) -> dict[str, Any]:
         path = self._settings.platform_config
         if not path:
             return {}
@@ -270,8 +278,32 @@ class WorkbenchService:
             values = load_platform_values(Path(path))
         except (OSError, ConfigurationError):
             return {}
-        models = values.get("models")
-        heat = models.get("heat_stress") if isinstance(models, dict) else None
+        return dict(values) if isinstance(values, dict) else {}
+
+    def _platform_models(self) -> dict[str, Any]:
+        models = self._platform_values().get("models")
+        return dict(models) if isinstance(models, dict) else {}
+
+    def _model_catalog(self) -> list[dict[str, Any]]:
+        """按 ``models`` 配置生成模型清单（顺序与 YAML 一致，保留未启用的）。"""
+        values = self._platform_values()
+        if not values.get("models"):
+            return []
+        return model_catalog(values)
+
+    def _default_model(self, models: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+        models = self._model_catalog() if models is None else models
+        preferred = default_capability(self._platform_values())
+        enabled = [item for item in models if item.get("enabled")]
+        if preferred:
+            for item in enabled:
+                if item.get("capability") == preferred:
+                    return item
+        return enabled[0] if enabled else None
+
+    def _model_settings(self) -> dict[str, Any]:
+        """读平台 YAML 里 ``models.heat_stress`` 的配置；未配置或不可读时返回空。"""
+        heat = self._platform_models().get("heat_stress")
         return dict(heat) if isinstance(heat, dict) else {}
 
     def _model_path(self) -> str:
