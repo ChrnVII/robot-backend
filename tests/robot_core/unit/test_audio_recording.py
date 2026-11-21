@@ -121,6 +121,31 @@ def test_device_failure_leaves_no_empty_file(tmp_path, monkeypatch):
     assert not (task_dir / "audio" / "session.wav").exists()
 
 
+def test_failed_state_is_published_only_after_cleanup(tmp_path, monkeypatch):
+    """对外报 failed 时，收尾（关 writer / 删空 WAV / 写元数据）必须已经做完。
+
+    这里刻意不加 sleep：一旦状态先翻、清理后做，紧循环就能稳定抓到残留的空文件。
+    """
+    monkeypatch.setattr(module, "ALLOWED_ROOT", tmp_path)
+    task_dir = tmp_path / "task"
+    task_dir.mkdir()
+    instance = module.AudioRecordingService(
+        config_path=tmp_path / "missing.yaml",
+        provider_factory=lambda _settings: FakeProvider(fail=True),
+    )
+    instance.start(task_dir)
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        active = instance.active()
+        if active is None:
+            break
+        if active["state"] == "failed":
+            assert not (task_dir / "audio" / "session.wav").exists()
+            assert (task_dir / "audio" / "recording.json").is_file()
+            return
+    raise AssertionError("录音线程没有在 3 秒内进入 failed 状态")
+
+
 def test_writes_sidecar_metadata_for_sync(service):
     """audio/recording.json 是给后处理算音视频偏移用的，字段不能少。"""
     import json

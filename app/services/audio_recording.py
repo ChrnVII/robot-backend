@@ -182,6 +182,7 @@ class AudioRecordingService:
     def _run(self, settings: AudioSettings, path: Path, state: dict[str, Any],
              limit_seconds: float = 0.0) -> None:
         writer: ContinuousWavWriter | None = None
+        failure: str | None = None
         try:
             # writer 放在线程里创建：设备打不开时就不会留下一个 44 字节的空 WAV。
             writer = ContinuousWavWriter(path, settings.sample_rate, settings.channels)
@@ -200,12 +201,10 @@ class AudioRecordingService:
             state["durationSeconds"] = float(continuous.get("durationSeconds") or 0.0)
             state["state"] = "completed"
         except AudioCaptureError as error:
-            state["state"] = "failed"
-            state["error"] = str(error)
+            failure = str(error)
             logger.warning("audio recording failed: %s", error)
         except Exception as error:  # noqa: BLE001 - 会话异常必须落进状态而不是吞掉
-            state["state"] = "failed"
-            state["error"] = str(error)
+            failure = str(error)
             logger.exception("audio recording crashed")
         finally:
             # capture_stream 正常路径会自己 close；异常路径可能还没关，
@@ -215,12 +214,22 @@ class AudioRecordingService:
                     writer.close()
                 except Exception as error:  # noqa: BLE001
                     logger.warning("close audio writer failed: %s", error)
-            if state["state"] == "failed":
+            if failure is not None:
+                state["error"] = failure
                 # 只删没写进任何数据的空文件；中途失败保留了数据的不删，留给现场判断
                 _discard(path)
-            state["finishedAt"] = time.time()
-            # 侧车元数据：记录起止时间，后处理可用它与视频的 started_at 算偏移（见 CHANGELOG 限制 1）
-            _write_metadata(path, state)
+            finished_at = time.time()
+            final_state = "failed" if failure is not None else str(state["state"])
+            # 侧车元数据：记录起止时间，后处理可用它与视频的 started_at 算偏移（见 CHANGELOG 限制 1）。
+            # 用副本写入：此时对外状态还没翻，但文件里必须是最终状态。
+            try:
+                _write_metadata(path, {**state, "state": final_state, "finishedAt": finished_at})
+            finally:
+                # **最后**才把对外状态定下来：关闭 writer / 删空文件 / 写元数据都已完成，
+                # /active 一旦报 failed，调用方看到的一定是收尾后的目录（不再有 0 字节 WAV）。
+                # 放在 finally 里是为了元数据写入意外抛错时状态也能落地，不会把会话卡在 recording。
+                state["finishedAt"] = finished_at
+                state["state"] = final_state
 
     @staticmethod
     def _public(state: dict[str, Any]) -> dict[str, Any]:
