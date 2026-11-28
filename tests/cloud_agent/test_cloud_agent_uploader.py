@@ -275,6 +275,49 @@ def test_complete_timeout_grows_with_file_size(env):
     assert timeout < 600
 
 
+async def test_upload_urls_use_the_platform_prefix(env):
+    """三条上传 URL 都走 /internal/inspection-robot/；前缀写错会表现成"status 404 → 取消"。"""
+    _root, config, _notes = env
+    server = FakeServer(received=[0, 1, 2, 3])
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return server.handler(request)
+
+    manager = make_manager(config, httpx.MockTransport(handler))
+    try:
+        await manager._upload(job_for())
+    finally:
+        await manager._client.aclose()
+
+    prefix = "/internal/inspection-robot/uploads/" + "u" * 8
+    assert seen == [f"{prefix}/status", f"{prefix}/complete"]
+
+
+def test_http_client_honors_verify_tls(env, monkeypatch):
+    """上传是四条外呼之一：verify 与 Bearer 头都必须从 config 来。"""
+    root, config, _notes = env
+    config.verify_tls = False
+    captured: dict = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(uploader_module.httpx, "AsyncClient", FakeClient)
+
+    async def noop(payload: dict) -> None:
+        pass
+
+    manager = UploadManager(Sandbox(str(root)), config, noop)
+    manager._http()
+
+    assert captured["verify"] is False
+    assert captured["headers"]["Authorization"] == "Bearer test-token"
+    assert captured["base_url"] == "http://127.0.0.1:9"
+
+
 async def test_failure_is_reported_back(env):
     root, config, notes = env
 

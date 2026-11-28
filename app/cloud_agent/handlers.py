@@ -521,7 +521,7 @@ async def _camera_preset_goto(payload: dict[str, Any], ctx: HandlerContext) -> d
 async def _camera_snapshot(payload: dict[str, Any], ctx: HandlerContext) -> dict[str, Any]:
     """抓一张并立刻把二进制回传。
 
-    图像本体走 `/internal/snapshot/{request_id}`，这条命令的回包只有元信息：
+    图像本体走 `/internal/inspection-robot/snapshot/{command_id}`，这条命令的回包只有元信息：
     控制通道单帧上限 256KB，一张图 base64 之后还要涨 33%，塞进来会挤掉命令队列。
     """
     if ctx.snapshots is None:

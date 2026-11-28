@@ -53,6 +53,9 @@ deploy/quick_start_up.sh restart
 | `BACKEND_PORT` | `8100` | 后端端口 |
 | `ROBOT_CLOUD_AGENT_ENABLED` | `true` | `false` 时不启动 cloud-agent |
 | `ROBOT_CLOUD_AGENT_CONFIG` | `configs/cloud-agent.toml` | cloud-agent 配置 |
+| `ROBOT_CLOUD_AGENT_SERVER` | 空 | 平台地址（HTTP 根），也可写进 TOML/启动参数 |
+| `ROBOT_CLOUD_AGENT_TENANT_CODE` | 空 | 企业编号，注册与轮换必填 |
+| `ROBOT_CLOUD_AGENT_WS_BASE` | 空 | WS 根，留空表示与 `server` 同源同前缀 |
 
 日志在 `logs/<组件>.log`，pid 在 `run/<组件>.pid`。脚本只处理自己托管的进程；
 不在 pidfile 里的实例默认不动，`stop --all` 才会一并停止。
@@ -66,14 +69,28 @@ deploy/quick_start_up.sh restart
 已并入 `app/cloud_agent`，作为**后台服务进程**运行——和 `inspection-worker`、`robot-core`
 同一套管理方式：独立 pid、独立日志、单独启停、常驻事件循环；只是共用 backend 的 `.venv`。
 
+云端是 `tingfeng` 平台（多租户）。与旧版独立的 `robot-monitor` 相比，地址变成
+`/internal/inspection-robot/*` 与 `/ws/inspection-robot/agent`，注册时多一个企业编号：
+
 ```bash
-.venv/bin/python -m app.cloud_agent
+# 只配 server 时，HTTP 与 WS 都指向该域名根
+.venv/bin/python -m app.cloud_agent --server https://inspection.example.com --tenant-code acme
+
+# HTTP 与 WS 前缀不同时才加 --ws-base
+.venv/bin/python -m app.cloud_agent --server https://inspection.example.com \
+  --ws-base wss://inspection.example.com/ws --tenant-code acme
 ```
 
-- 只出站连云端，不监听 TCP；本地控制面默认 `run/cloud-agent.sock`
-- backend 的「云端接入」页面经 `ROBOT_CLOUD_AGENT_SOCKET`（默认同上）访问它
+也可以只写环境变量：`ROBOT_CLOUD_AGENT_SERVER`、`ROBOT_CLOUD_AGENT_TENANT_CODE`、
+`ROBOT_CLOUD_AGENT_WS_BASE`（优先级：命令行 > 环境变量 > `configs/cloud-agent.toml`）。
+
+- 只出站连平台，不监听 TCP；本地控制面默认 `run/cloud-agent.sock`
+- backend 的「云端接入」页面经 `ROBOT_CLOUD_AGENT_SOCKET`（默认同上）访问它，
+  地址、企业编号、共享目录都可以在页面上改
 - 未启动时页面显示「未运行」，本地业务不受影响
-- 凭据默认放 `<项目>/.cloud-agent/`（0600），可用 `ROBOT_CLOUD_AGENT_STATE_DIR` 改
+- 凭据默认放 `<项目>/.cloud-agent/`（0600），按「平台地址 + 企业编号」分槽，
+  可用 `ROBOT_CLOUD_AGENT_STATE_DIR` 改
+- 企业编号没填时不会发出注册请求，页面/日志会直接提示去补配置
 
 ## 联调与开发（无硬件）
 

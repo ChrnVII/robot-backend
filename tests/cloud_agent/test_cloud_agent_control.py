@@ -234,6 +234,23 @@ async def test_prepare_without_server_waits_as_unregistered(tmp_path):
     assert agent.state.state == "unregistered"
 
 
+async def test_set_config_accepts_tenant_code_and_resets_identity(tmp_path, share):
+    """企业编号是白名单字段，且换企业必须换身份：旧 token 属于上一家。"""
+    config = make_config(tmp_path)
+    config.token = "old-token"
+    config.agent_id = "old-id"
+    config.tenant_code = "acme"
+
+    agent = CloudAgent(config)
+    await agent.set_config({"tenant_code": "beta"})
+
+    assert agent.config.tenant_code == "beta"
+    assert agent.config.token == "", "换企业必须清掉旧 token"
+    assert agent.config.agent_id == ""
+    reloaded = load_config(config.config_path)
+    assert reloaded.tenant_code == "beta"
+
+
 async def test_set_config_persists_and_clears_token_when_server_changes(tmp_path, share):
     config = make_config(tmp_path)
     config.token = "old-token"
@@ -249,8 +266,10 @@ async def test_set_config_persists_and_clears_token_when_server_changes(tmp_path
     await agent.set_config({"server": "https://new.example.com"})
 
     assert agent.config.server == "https://new.example.com"
-    assert agent.config.token == "", "换云端必须清掉旧 token"
+    assert agent.config.token == "", "换云平台必须清掉旧 token"
     assert agent.config.agent_id == ""
+    # WS 根没显式配过时必须跟着 server 走，否则会一直重连旧域名
+    assert agent.config.ws_url == "wss://new.example.com/ws/inspection-robot/agent"
 
 
 async def test_put_credential_writes_slot_and_config(tmp_path, share):
@@ -287,6 +306,18 @@ async def test_set_config_cancels_pending_enroll(tmp_path, share):
 
     assert agent._enroll_task is None
     assert agent.state.pending is None
+    assert task.cancelled()
+
+
+async def test_set_config_cancels_pending_enroll_when_tenant_changes(tmp_path, share):
+    """换企业同样会让挂在旧企业上的待批准申请失效，必须先停。"""
+    agent = CloudAgent(make_config(tmp_path))
+    task = asyncio.create_task(asyncio.sleep(60))
+    agent._enroll_task = task
+
+    await agent.set_config({"tenant_code": "beta"})
+
+    assert agent._enroll_task is None
     assert task.cancelled()
 
 
@@ -373,7 +404,19 @@ async def test_cancel_upload_reports_missing_manager(tmp_path):
 
 
 def test_repo_layout_matches_expected_paths():
-    """防止测试自己在错误目录下跑：contract 与源码必须同时存在。"""
+    """防止测试自己在错误目录下跑：平台契约与源码必须能定位到。"""
+    import os
+
     root = Path(__file__).resolve().parents[2]
-    assert (root / "tests" / "contracts" / "protocol-frames.json").is_file()
+    contract = Path(
+        os.environ.get(
+            "INSPECTION_ROBOT_CONTRACT_FILE",
+            root.parent.parent
+            / "tingfeng"
+            / "contracts"
+            / "inspection-robot"
+            / "protocol-frames.json",
+        )
+    )
+    assert contract.is_file(), f"平台契约样例不存在：{contract}"
     assert (root / "app" / "cloud_agent" / "protocol.py").is_file()

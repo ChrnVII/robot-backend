@@ -120,7 +120,7 @@ def test_same_server_different_spellings_share_one_slot(tmp_path):
     forms = [
         "https://a.example.com",
         "https://a.example.com/",
-        "wss://a.example.com/ws/agent",
+        "HTTPS://a.example.com",
     ]
     paths = {slot_path(config, form) for form in forms}
     assert len(paths) == 1
@@ -128,6 +128,32 @@ def test_same_server_different_spellings_share_one_slot(tmp_path):
 
     save(make_config(tmp_path, server=forms[0]), creds(forms[0], token="rma_a"))
     assert load(make_config(tmp_path, server=forms[2])).token == "rma_a"
+
+
+def test_tenant_code_participates_in_slot_key(tmp_path):
+    """同一域名下两家企业必须分开存：槽键带上企业编号，否则互相覆盖。"""
+    base = "https://inspection.example.com"
+    acme = make_config(tmp_path, server=base, tenant_code="acme")
+    beta = make_config(tmp_path, server=base, tenant_code="beta")
+
+    save(acme, creds(base, token="rma_acme", agent_id="node-acme", tenant_code="acme"))
+    save(beta, creds(base, token="rma_beta", agent_id="node-beta", tenant_code="beta"))
+
+    assert slot_path(acme, base) != slot_path(beta, base)
+    assert load(acme).token == "rma_acme"
+    assert load(beta).token == "rma_beta"
+    assert load(acme).tenant_code == "acme"
+    # 凭据文件里也带着企业编号，排障时不用猜这家是谁
+    assert load(beta).agent_id == "node-beta"
+
+
+def test_load_ignores_other_tenants_slot(tmp_path):
+    """配了企业编号就不能拿别家的 token：那只会换来一次 4401。"""
+    base = "https://inspection.example.com"
+    save(make_config(tmp_path, server=base, tenant_code="acme"),
+         creds(base, token="rma_acme", tenant_code="acme"))
+
+    assert load(make_config(tmp_path, tenant_code="beta")) is None
 
 
 def test_multiple_slots_without_current_refuses_to_guess(tmp_path):

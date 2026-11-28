@@ -1,25 +1,25 @@
 """线上协议：消息帧、命令枚举、错误码。
 
-**这份文件在 server/backend 与 agent 各有一份，内容必须完全一致。**
+**这份文件在平台后端（``app/inspection_robot/protocol.py``）与机器人上位机
+（``app/cloud_agent/protocol.py``）各有一份，内容必须完全一致。**
 
-为什么不抽成共享包：这个协议总共 200 行，抽成独立包要付出三个具体成本——
-两个项目的 pyproject 都要写 path 依赖、给 B 装 agent 要装两个 wheel、改一行注释
-要动第三个项目。复制只带来一个风险：两端漂移。
+为什么不抽成共享包：这个协议总共三百行，抽成独立包要付出三个具体成本——
+两个项目都要写依赖、给机器人装环境要多装一个 wheel、改一行注释要动第三个项目。
+复制只带来一个风险：两端漂移。
 
 漂移由两道测试挡住，两边都会跑：
 
-1. `test_protocol_copy_is_identical` —— 逐字节比对两份源码。它保证"改协议必须
-   同时改两边"，不靠人记得。
-2. `test_golden_frame_roundtrip` —— 两端都读仓库根的 `contract/protocol-frames.json`，
-   断言自己的解析与序列化结果与样例一致。即使有人把两份都改了，只要改出的形状
-   不同，也过不了。
+1. ``test_protocol_copy_is_identical`` —— 逐字节比对两份源码，保证"改协议必须同时
+   改两边"，不靠人记得。
+2. ``test_golden_frame_roundtrip`` —— 两端都读平台仓库里的唯一一份契约样例
+   ``contracts/inspection-robot/protocol-frames.json``，断言自己的解析与序列化结果
+   与样例一致。即使两份实现被一起改错，形状对不上也过不了。
 
 帧是 JSON 而不是二进制：可读、可 grep、可贴进日志。控制通道上每秒最多几十帧，
-这点序列化开销无关紧要。大块数据不走这里，走 HTTP。
+这点序列化开销无关紧要；大块数据走 HTTP。
 
-四条链路各自有 QoS 契约（见 `docs/实时接入平台架构与远程监控实施方案.md` §3.2），
-但**只有控制与状态共用这条 C0 连接**：状态帧允许整帧丢弃，命令帧不允许。媒体走
-独立的 `/ws/agent/media`（二进制帧头见本文件末尾），事件走 HTTP 批量上报。
+控制与状态共用这条控制连接（C0）：状态帧允许整帧丢弃，命令帧不允许。媒体走独立的
+``/ws/inspection-robot/agent/media``（二进制帧头见本文件末尾），事件走 HTTP 批量上报。
 """
 
 from __future__ import annotations

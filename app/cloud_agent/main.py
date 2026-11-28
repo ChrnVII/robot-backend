@@ -50,8 +50,22 @@ def build_parser() -> argparse.ArgumentParser:
         description="把工控机目录只读共享给云端，并在本地提供状态/控制面",
     )
     parser.add_argument("--config", default=None, help="TOML 配置文件路径")
-    parser.add_argument("--server", default=None, help="云端地址，https:// 或 wss:// 均可")
-    parser.add_argument("--token", default=None, help="设备 token（云端 issue-token 签发）")
+    parser.add_argument(
+        "--server",
+        default=None,
+        help="平台地址（HTTP 根），如 https://inspection.example.com，可带路径前缀",
+    )
+    parser.add_argument(
+        "--ws-base",
+        default=None,
+        help="WS 根地址；不填则与 --server 同源同前缀（两者前缀不同时才需要）",
+    )
+    parser.add_argument(
+        "--tenant-code",
+        default=None,
+        help="企业编号（平台登录时也用），注册与轮换都需要",
+    )
+    parser.add_argument("--token", default=None, help="设备 token（平台「巡检机器人」页签发）")
     parser.add_argument("--root", default=None, help="要共享的目录（任意路径，只读）")
     parser.add_argument("--name", default=None, help="本机名称，仅用于云端展示")
     parser.add_argument("--state-dir", default=None, help="凭据目录，默认项目内 .cloud-agent/")
@@ -102,6 +116,8 @@ def _resolve_config(args: argparse.Namespace) -> AgentConfig:
         config = load_config(
             path,
             server=args.server,
+            ws_base=args.ws_base,
+            tenant_code=args.tenant_code,
             token=args.token,
             root=args.root,
             name=args.name,

@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 import time
 
 import pytest
 
+from app.cloud_agent import client as client_module
 from app.cloud_agent.client import AgentClient
 from app.cloud_agent.config import AgentConfig
 from app.cloud_agent.protocol import Message
@@ -158,6 +160,91 @@ async def test_hello_declares_capabilities_explicitly(client: AgentClient):
     # 每一项都必须有对应的生产者/消费者，否则页面会等一个永远不来的东西。
     assert {"media.ws.v1", "camera.ptz", "camera.snapshot"} <= set(CAPABILITIES)
     assert {"state.v1", "events.batch.v1"} <= set(CAPABILITIES)
+
+
+def test_hello_reports_the_platform_node_code(client: AgentClient):
+    """平台返回的 agent_id（节点编号）优先：页面、事件去重都以它为准。"""
+    client.config.agent_id = "node-9f3c1a"
+    client.config.name = "lab-01"
+
+    body = json.loads(client._hello().to_json())
+
+    assert body["agent_id"] == "node-9f3c1a"
+
+
+def test_hello_falls_back_to_name_before_enrollment(client: AgentClient):
+    """首次注册前还没有 node_code：退回 name/hostname，保持旧行为。"""
+    client.config.agent_id = ""
+    client.config.name = "lab-01"
+
+    body = json.loads(client._hello().to_json())
+
+    assert body["agent_id"] == "lab-01"
+
+
+async def test_control_ws_uses_platform_path_headers_and_tls(
+    client: AgentClient, monkeypatch
+):
+    """控制通道：新路径、Bearer 头、verify_tls 三者都要对。"""
+    client.config.server = "https://inspection.example.com"
+    client.config.token = "rma_x"
+    client.config.verify_tls = False
+    captured: dict = {}
+
+    def fake_connect(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        raise RuntimeError("stop before handshake")
+
+    monkeypatch.setattr(client_module.websockets, "connect", fake_connect)
+
+    with pytest.raises(RuntimeError):
+        await client._session()
+
+    assert captured["url"] == "wss://inspection.example.com/ws/inspection-robot/agent"
+    assert captured["additional_headers"]["Authorization"] == "Bearer rma_x"
+    context = captured["ssl"]
+    assert isinstance(context, ssl.SSLContext)
+    assert context.check_hostname is False
+    assert context.verify_mode == ssl.CERT_NONE
+
+
+async def test_snapshot_upload_uses_platform_path_and_verify_tls(
+    client: AgentClient, monkeypatch
+):
+    """快照回传是四条外呼之一：地址、Bearer、verify_tls 过去全漏了。"""
+    client.config.token = "rma_x"
+    client.config.verify_tls = False
+    captured: dict = {}
+
+    class FakeResponse:
+        status_code = 200
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["client"] = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            captured["url"] = url
+            captured["headers"] = kwargs["headers"]
+            captured["content"] = kwargs["content"]
+            return FakeResponse()
+
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", FakeClient)
+
+    await client._send_snapshot("cmd-1", b"jpeg-bytes", {"captured_at": 123})
+
+    assert captured["url"] == "http://127.0.0.1:8000/internal/inspection-robot/snapshot/cmd-1"
+    assert captured["client"]["verify"] is False, "verify_tls 必须传到快照回传这一路"
+    assert captured["headers"]["Authorization"] == "Bearer rma_x"
+    assert captured["headers"]["X-Captured-At"] == "123"
+    assert captured["content"] == b"jpeg-bytes"
 
 
 # --- 向前兼容（P0 验收项）-----------------------------------------------

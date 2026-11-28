@@ -42,7 +42,7 @@ from websockets.exceptions import ConnectionClosed
 
 from . import __version__
 from .backend import LocalBackend
-from .config import AgentConfig, resolve_state_dir
+from .config import SNAPSHOT_PATH, AgentConfig, resolve_state_dir
 from .enroll import rotate
 from .errors import AgentCommandError
 from .events import EventOutbox, EventUploader
@@ -73,7 +73,7 @@ MAX_BACKOFF = 30.0
 #: 云端据此决定是否显示"高清 / 云台 / 快照"按钮；**声明了却没实现，页面会在
 #: 按下去的那一刻才失败**，比不显示按钮更糟。所以这里只列真的做完了的东西：
 #:
-#:   media.ws.v1     —— /ws/agent/media 上行通道
+#:   media.ws.v1     —— /ws/inspection-robot/agent/media 上行通道
 #:   camera.ptz      —— 云台方向控制（含租约与仲裁）
 #:   camera.snapshot —— 快照兜底
 #:   state.v1        —— 分组状态上报（P3 接通生产者后才算真具备）
@@ -258,35 +258,42 @@ class AgentClient:
 
         if outcome.code == "revoked":
             logger.error(
-                "这台 A 已吊销本机的 token：%s\n"
-                "到 A 的「节点」页给这台机器重新签发，别直接重新注册——那会多出一台节点。",
+                "平台已吊销本机的 token：%s\n"
+                "到平台「巡检机器人」页给这台机器重新签发凭据，别直接重新注册——那会多出一台节点。",
                 outcome.message,
             )
         elif outcome.code == "token_mismatch":
             logger.error(
-                "token 与 A 的记录对不上：%s\n"
-                "用 `robot-monitor-server issue-token` 拿到的新 token 启动。",
+                "token 与平台的记录对不上：%s\n"
+                "到平台「巡检机器人」页重新签发凭据，再用新 token 启动（或在页面里手工填凭据）。",
                 outcome.message,
             )
         elif outcome.code == "unknown_agent":
             logger.error(
-                "这台 A 不认识本机的 agent_id：%s\n"
-                "如果是换了一台 A，用 --server 指向原来那台；确实要换，就删掉本地凭据重新注册。",
+                "平台不认识本机的 agent_id：%s\n"
+                "如果是换了一个平台，用 --server 指向原来那个；确实要换，就删掉本地凭据重新注册。",
+                outcome.message,
+            )
+        elif outcome.code == "missing_tenant_code":
+            logger.error(
+                "缺少企业编号（tenant_code），无法轮换：%s\n"
+                "在配置里补上平台登录时使用的企业编号，再重试。",
                 outcome.message,
             )
         else:
             logger.error(
-                "轮换没有成功（%s）：%s\n稍后重启再试，或到 A 上 `robot-monitor-server pending` 看看。",
+                "轮换没有成功（%s）：%s\n稍后重启再试，或到平台「巡检机器人」页的待批准列表里看看。",
                 outcome.code or "unknown",
                 outcome.message or "没有更多信息",
             )
         return False
 
     async def _session(self) -> None:
-        headers = {"Authorization": f"Bearer {self.config.token}"}
+        headers = self.config.auth_headers()
         async with websockets.connect(
             self.config.ws_url,
             additional_headers=headers,
+            ssl=self.config.ws_ssl(self.config.ws_url),
             max_size=MAX_FRAME_BYTES * 4,
             open_timeout=self.config.open_timeout,
             close_timeout=5,
@@ -438,14 +445,17 @@ class AgentClient:
         """
         if not self.config.token:
             raise AgentCommandError(ErrorCode.UNAUTHORIZED, "还没有云端凭据，无法回传快照")
-        url = f"{self.config.http_base}/internal/snapshot/{request_id}"
-        headers = {
-            "Authorization": f"Bearer {self.config.token}",
-            "Content-Type": "image/jpeg",
-            "X-Captured-At": str(meta.get("captured_at") or ""),
-        }
+        url = f"{self.config.http_base}{SNAPSHOT_PATH.format(command_id=request_id)}"
+        headers = self.config.auth_headers(
+            **{
+                "Content-Type": "image/jpeg",
+                "X-Captured-At": str(meta.get("captured_at") or ""),
+            }
+        )
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(
+                timeout=30.0, verify=self.config.verify_tls
+            ) as client:
                 response = await client.post(url, content=image, headers=headers)
         except httpx.HTTPError as exc:
             raise AgentCommandError(
@@ -582,8 +592,12 @@ class AgentClient:
         )
 
     def _hello(self) -> Message:
+        # agent_id 上报平台注册时返回的 node_code：页面上的「节点编号」、
+        # 事件去重的 (agent_id, event_seq) 都以它为准。首次注册前还没有这个值，
+        # 退回 name/hostname 保持老行为，平台按申请记录关联即可。
+        node_code = (self.config.agent_id or "").strip()
         return Message.hello_frame(
-            agent_id=self.config.name or socket.gethostname(),
+            agent_id=node_code or self.config.name or socket.gethostname(),
             payload={
                 "hostname": socket.gethostname(),
                 "os": platform.system().lower(),

@@ -15,6 +15,9 @@ agent 不参与——否则同一套丢帧逻辑要在三个地方各写一遍�
 
 为什么是独立的 WS 而不是复用控制连接：媒体帧会把控制帧堵在后面（TCP 队头），
 一次卡顿就是"云台点了没反应"。这也是方案把 C0/C1 分开的直接原因。
+
+云端端点：`{ws_base}/ws/inspection-robot/agent/media?session_id=...`（见 config.py，
+HTTP 与 WS 前缀可分开配置）。
 """
 
 from __future__ import annotations
@@ -292,7 +295,9 @@ class MediaSession:
         task.add_done_callback(self._tasks.discard)
 
     def _cloud_url(self) -> str:
-        return f"{self.config.ws_url}/media"
+        # 路径（/ws/inspection-robot/agent + /media）由 config 统一给出：
+        # 平台换前缀时只改配置，不用在三个文件里找硬编码字符串。
+        return self.config.media_ws_url
 
     def _local_url(self) -> str:
         # 用 urlsplit 取 netloc，而不是字符串切分：backend_url 若被写成
@@ -434,7 +439,8 @@ class MediaSession:
         url = f"{self._cloud_url()}?{urlencode(query)}"
         return await websockets.connect(
             url,
-            additional_headers={"Authorization": f"Bearer {token}"},
+            additional_headers=self.config.auth_headers(),
+            ssl=self.config.ws_ssl(url),
             max_size=MEDIA_MAX_BYTES,
             open_timeout=self.config.open_timeout,
             close_timeout=5,

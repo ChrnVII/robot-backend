@@ -67,6 +67,18 @@ def test_config_update_only_sends_given_fields():
     }
 
 
+def test_config_update_maps_tenant_code():
+    """页面新增的「企业编号」必须落到 cloud-agent 的 tenant_code，不能在这一层被过滤掉。"""
+    gateway = FakeGateway()
+    body = CloudConfigUpdate(tenantCode="acme")
+
+    run(cloud_link.update_cloud_config(fake_request(), body, gateway))
+
+    op, params = gateway.calls[-1]
+    assert op == "set_config"
+    assert params["config"] == {"tenant_code": "acme"}
+
+
 def test_empty_config_update_does_not_touch_agent():
     gateway = FakeGateway()
     run(cloud_link.update_cloud_config(fake_request(), CloudConfigUpdate(), gateway))

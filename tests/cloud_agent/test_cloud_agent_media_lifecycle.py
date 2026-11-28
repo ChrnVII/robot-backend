@@ -9,26 +9,28 @@
   上留一个永久重试的僵尸任务，日志里只剩刷屏的 4404。
 
 所以这里用假 socket 精确验证三种收尾：本地先断 → 可重连；云端要求停 → 收敛；
-云端已回收会话 → 收敛。
+云端已回收会话 → 收敛。另外钉住媒体 WS 的地址与 TLS 参数。
 """
 
 from __future__ import annotations
 
 import asyncio
+import ssl
 
 import pytest
 
+from app.cloud_agent import media as media_module
+from app.cloud_agent.config import MEDIA_PATH, WS_PATH, AgentConfig
 from app.cloud_agent.media import MediaError, MediaSession
 from app.cloud_agent.protocol import Message, MessageType
 
 pytestmark = pytest.mark.no_database
 
 
-class Config:
-    token = "agent-token"
-    backend_url = "http://127.0.0.1:8100"
-    backend_token = ""
-    open_timeout = 5
+def make_config(**kwargs) -> AgentConfig:
+    settings = {"server": "https://inspection.example.com", "token": "agent-token"}
+    settings.update(kwargs)
+    return AgentConfig(**settings)
 
 
 class ScriptedSocket:
@@ -60,7 +62,7 @@ class HangingSocket(ScriptedSocket):
 
 
 def make_session(cloud, local) -> MediaSession:
-    session = MediaSession(Config(), "med-1", "", "low")  # type: ignore[arg-type]
+    session = MediaSession(make_config(), "med-1", "", "low")
     session._open_cloud = _return(cloud)   # type: ignore[assignment]
     session._open_local = _return(local)   # type: ignore[assignment]
     return session
@@ -127,7 +129,7 @@ async def test_local_backend_down_before_first_frame_fails_fast():
     云端据此给页面一个具体原因（backend_unreachable），并把它当可重连故障，
     而不是"这台设备不支持画面"。
     """
-    session = MediaSession(Config(), "med-1", "", "low")  # type: ignore[arg-type]
+    session = MediaSession(make_config(), "med-1", "", "low")
     session._open_cloud = _return(ScriptedSocket())       # type: ignore[assignment]
 
     async def refusing(*args, **kwargs):
@@ -140,3 +142,44 @@ async def test_local_backend_down_before_first_frame_fails_fast():
 
     assert raised.value.code == "backend_unreachable"
     assert raised.value.retry is True
+
+
+async def test_cloud_media_ws_uses_platform_path_headers_and_tls(monkeypatch):
+    """媒体上行：新路径、Bearer 头、verify_tls 三者都要对。"""
+    session = MediaSession(make_config(verify_tls=False), "med-1", "", "low")
+    captured: dict = {}
+
+    async def fake_connect(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(media_module.websockets, "connect", fake_connect)
+
+    await session._open_cloud()
+
+    assert captured["url"].startswith(
+        f"wss://inspection.example.com{WS_PATH}{MEDIA_PATH}?session_id=med-1"
+    )
+    assert captured["additional_headers"]["Authorization"] == "Bearer agent-token"
+    # verify_tls=False 必须体现成一个"不校验证书"的 SSLContext
+    context = captured["ssl"]
+    assert isinstance(context, ssl.SSLContext)
+    assert context.check_hostname is False
+    assert context.verify_mode == ssl.CERT_NONE
+
+
+async def test_cloud_media_ws_verifies_certificates_by_default(monkeypatch):
+    session = MediaSession(make_config(), "med-1", "", "low")
+    captured: dict = {}
+
+    async def fake_connect(url, **kwargs):
+        captured["url"] = url
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(media_module.websockets, "connect", fake_connect)
+
+    await session._open_cloud()
+
+    assert captured["ssl"] is True

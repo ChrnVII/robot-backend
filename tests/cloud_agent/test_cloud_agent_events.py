@@ -15,6 +15,8 @@ import time
 
 import pytest
 
+from app.cloud_agent import events as events_module
+from app.cloud_agent.config import AgentConfig
 from app.cloud_agent.events import EventOutbox, EventUploader
 from app.cloud_agent.state_reporter import StateReporter
 
@@ -289,6 +291,54 @@ async def test_flush_without_token_is_a_noop(tmp_path):
 
     assert await uploader.flush() == 0
     assert len(await outbox.pending()) == 1
+
+
+async def test_flush_posts_to_the_platform_events_endpoint(tmp_path, monkeypatch):
+    """事件链路也是四条外呼之一：地址、Bearer、verify 都要跟着配置走。"""
+    outbox = await make_outbox(tmp_path)
+    await outbox.append("x", {})
+    config = AgentConfig(
+        server="https://inspection.example.com",
+        token="rma_t",
+        agent_id="node-1",
+        verify_tls=False,
+    )
+    uploader = EventUploader(config, outbox)
+    captured: dict = {}
+
+    class FakeResponse:
+        status_code = 200
+        content = b'{"acked_seq": 1}'
+        text = ""
+
+        def json(self):
+            return {"acked_seq": 1}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["client"] = kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            captured["url"] = url
+            captured["json"] = kwargs.get("json")
+            captured["headers"] = kwargs.get("headers")
+            return FakeResponse()
+
+    monkeypatch.setattr(events_module.httpx, "AsyncClient", FakeClient)
+
+    assert await uploader.flush() == 1
+
+    assert captured["url"] == "https://inspection.example.com/internal/inspection-robot/events"
+    assert captured["client"]["verify"] is False, "verify_tls 必须传到事件上报这一路"
+    assert captured["headers"]["Authorization"] == "Bearer rma_t"
+    assert captured["json"]["agent_id"] == "node-1"
+    assert (await outbox.stats())["count"] == 0
 
 
 async def test_appending_wakes_the_uploader(tmp_path):

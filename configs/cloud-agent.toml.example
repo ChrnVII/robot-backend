@@ -1,20 +1,27 @@
 # cloud-agent 配置示例。
 # 页面上的修改会写回这个文件；token 不在其中（见凭据目录）。
 
-# 云端地址。https:// 或 wss://host/ws/agent 都可以。
-server = "https://files.example.com"
+# 平台地址（HTTP 根）。带路径前缀也可以，例如 https://域名/robot。
+server = "https://inspection.example.com"
+
+# 企业编号：平台登录时也用它。注册与自助轮换都必须带，留空会在注册前被本地拦下。
+tenant_code = "acme"
+
+# WS 根地址。默认留空 = 与 server 同源同前缀（拼 WS 地址时才把 http(s) 换成 ws(s)）；
+# 平台把 /ws/ 与 /internal/ 放在不同前缀时才需要显式写，例如：
+# ws_base = "wss://inspection.example.com/ws"
 
 # 共享目录：任意绝对路径，只读。root 填 "/" 等于把整块盘交给云端的读取能力，
 # 部署时请自己确认这个范围是不是你想要的。
 root = "/srv/share"
 
-# 本机在云端显示的名字；不填则用 hostname。
+# 本机在平台显示的名字；不填则用 hostname。
 name = "robot-production-001"
 
-# 同时上传的分片数。3 是经验值：再高会让云端磁盘寻道成为瓶颈。
+# 同时上传的分片数。3 是经验值：再高会让平台磁盘寻道成为瓶颈。
 max_concurrent_uploads = 3
 
-# 应用层心跳间隔（秒）。云端用它判断"这台设备还在线"。
+# 应用层心跳间隔（秒）。平台用它判断"这台设备还在线"。
 heartbeat_interval = 15.0
 
 # 自签证书的内网测试才设为 false。
@@ -28,14 +35,8 @@ control_socket = "run/cloud-agent.sock"
 
 # 本机 robot backend 的 HTTP 地址。云台、预置点、快照、实时画面都从这里取。
 # 生产形态是 8100（deploy/quick_start_up.sh 的 BACKEND_PORT）；用 `fastapi dev`
-# 联调时它监听 8000 —— 但 8000 也常被云端 monitor server 占用，两者同机时
-# 必须错开。填错的典型症状：预置点 503、实时画面报"本机预览通道不可用"。
-backend_url = "http://127.0.0.1:8100"
-
-# 本机 robot backend 的 HTTP 地址。云台、预置点、快照、实时画面都从这里取。
-# 生产形态是 8100（deploy/quick_start_up.sh 的 BACKEND_PORT）；用 `fastapi dev`
-# 联调时它监听 8000 —— 但 8000 也常被云端 monitor server 占用，两者同机时
-# 必须错开。填错的典型症状：预置点 503、实时画面报"本机预览通道不可用"。
+# 联调时它监听 8000 —— 8000 也常被别的服务占用，两者同机时必须错开。
+# 填错的典型症状：预置点 503、实时画面报"本机预览通道不可用"。
 backend_url = "http://127.0.0.1:8100"
 
 # 凭据目录。留空则默认 <项目>/.cloud-agent/（0600）。

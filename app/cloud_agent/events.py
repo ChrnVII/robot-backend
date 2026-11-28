@@ -35,7 +35,7 @@ from typing import Any
 
 import httpx
 
-from .config import AgentConfig
+from .config import EVENTS_PATH, AgentConfig
 
 logger = logging.getLogger("robot-cloud-agent")
 
@@ -418,12 +418,13 @@ class EventUploader:
             "cursor": acked,
             "batch": batch,
         }
-        url = f"{self.config.http_base}/internal/events"
-        headers = {
-            "Authorization": f"Bearer {self.config.token}",
-            "Content-Type": "application/json",
-        }
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+        url = f"{self.config.http_base}{EVENTS_PATH}"
+        headers = self.config.auth_headers(**{"Content-Type": "application/json"})
+        # verify 必须跟着配置走：事件是四条外呼链路之一，漏掉它等于
+        # 关掉校验时这一路仍在挑证书，页面上的开关就成了假的。
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(20.0), verify=self.config.verify_tls
+        ) as client:
             response = await client.post(url, json=body, headers=headers)
         if response.status_code >= 400:
             raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")

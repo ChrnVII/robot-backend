@@ -52,6 +52,8 @@ logger = logging.getLogger("robot-cloud-agent")
 # 属于"改完重启"的范畴，不给热更新。
 EDITABLE_FIELDS = (
     "server",
+    "ws_base",
+    "tenant_code",
     "root",
     "name",
     "heartbeat_interval",
@@ -201,6 +203,8 @@ class CloudAgent(AgentObserver):
         self.config.token = self.config.token or credentials.token
         self.config.agent_id = self.config.agent_id or credentials.agent_id
         self.config.instance_id = self.config.instance_id or credentials.instance_id
+        # 老槽里可能没有企业编号：补进来，否则下一次轮换会缺 tenant_code。
+        self.config.tenant_code = self.config.tenant_code or (credentials.tenant_code or "")
         if not self.config.root:
             self.config.root = credentials.root or ""
         if not self.config.name:
@@ -344,10 +348,14 @@ class CloudAgent(AgentObserver):
             clean[key] = value
 
         previous_server = self.config.server
+        previous_tenant = self.config.tenant_code
         updated = self.config.replace(**clean)
 
-        # 换云端地址必须换身份：旧 token 是旧云端签的，带过去只会换来 4401。
-        if "server" in clean and not same_server(previous_server, updated.server):
+        # 换平台地址或换企业编号都必须换身份：旧 token 是另一个（地址 + 企业）
+        # 组合签发的，带过去只会换来 4401，还会把新企业的槽写成旧 token。
+        changed_server = "server" in clean and not same_server(previous_server, updated.server)
+        changed_tenant = "tenant_code" in clean and updated.tenant_code != previous_tenant
+        if changed_server or changed_tenant:
             updated.token = ""
             updated.agent_id = ""
             updated.instance_id = ""
@@ -368,7 +376,8 @@ class CloudAgent(AgentObserver):
 
     async def set_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         previous_root = self.config.root
-        if {"server", "root"} & set(payload):
+        # 换地址 / 换目录 / 换企业都会让"正在等待批准"的那条申请失效，先停掉。
+        if {"server", "root", "tenant_code"} & set(payload):
             await self._stop_enroll()
         self._update_config(payload)
         self._auto_enroll_attempted = False
@@ -389,6 +398,8 @@ class CloudAgent(AgentObserver):
         fresh.token = self.config.token
         fresh.agent_id = self.config.agent_id
         fresh.instance_id = self.config.instance_id
+        # 企业编号可能只是从凭据槽里补出来的，文件里未必有，别把它丢了
+        fresh.tenant_code = fresh.tenant_code or self.config.tenant_code
         fresh.config_path = self.config.config_path
         self.config = fresh
         self.state.configure(self.config)
@@ -405,11 +416,13 @@ class CloudAgent(AgentObserver):
             slots.append(
                 {
                     "server": item.server,
+                    "tenant_code": item.tenant_code or "",
                     "agent_id": item.agent_id,
                     "root": item.root or "",
                     "name": item.name or "",
                     "instance_id": item.instance_id or "",
-                    "active": same_server(item.server, self.config.server),
+                    "active": same_server(item.server, self.config.server)
+                    and (item.tenant_code or "") == (self.config.tenant_code or ""),
                 }
             )
         return {
@@ -426,7 +439,7 @@ class CloudAgent(AgentObserver):
         root: str | None = None,
         name: str | None = None,
     ) -> dict[str, Any]:
-        """手工填凭据：对应 `issue-token` 之后把 token 贴进来的场景。"""
+        """手工填凭据：对应平台「巡检机器人」页重新签发后把 token 贴进来的场景。"""
         await self._stop_enroll()
         credentials = Credentials(
             server=server,
@@ -434,6 +447,8 @@ class CloudAgent(AgentObserver):
             agent_id=agent_id or "",
             root=root or self.config.root or None,
             name=name or self.config.name,
+            instance_id=self.config.instance_id,
+            tenant_code=self.config.tenant_code,
         )
         save(self.config, credentials)
 
@@ -452,13 +467,20 @@ class CloudAgent(AgentObserver):
         return self.status()
 
     async def activate_credential(self, server: str) -> dict[str, Any]:
-        """切到本地已有的某个云端槽（页面「切换」按钮）。
+        """切到本地已有的某个云平台槽（页面「切换」按钮）。
 
         只换身份，不动凭据文件；root / name 缺省时才从槽里补。
+        配了企业编号时只切同一企业的槽——同一域名下不同企业的凭据不能混用。
         """
         await self._stop_enroll()
+        tenant = (self.config.tenant_code or "").strip()
         target = next(
-            (item for item in stored_slots(self.config) if same_server(item.server, server)),
+            (
+                item
+                for item in stored_slots(self.config)
+                if same_server(item.server, server)
+                and (not tenant or (item.tenant_code or "").strip() == tenant)
+            ),
             None,
         )
         if target is None:
@@ -468,6 +490,7 @@ class CloudAgent(AgentObserver):
         self.config.token = target.token
         self.config.agent_id = target.agent_id
         self.config.instance_id = target.instance_id
+        self.config.tenant_code = target.tenant_code or self.config.tenant_code
         if not self.config.root:
             self.config.root = target.root or ""
         if not self.config.name:

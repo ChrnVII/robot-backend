@@ -25,7 +25,12 @@ from typing import Any
 
 import httpx
 
-from .config import AgentConfig
+from .config import (
+    UPLOAD_CHUNK_PATH,
+    UPLOAD_COMPLETE_PATH,
+    UPLOAD_STATUS_PATH,
+    AgentConfig,
+)
 from .errors import AgentCommandError, UploadCancelled, UploadFailed
 from .protocol import ErrorCode
 from .sandbox import Sandbox, SandboxError
@@ -40,7 +45,7 @@ RETRY_BASE_DELAY = 0.5
 # 这段时间与文件大小成正比。用默认的 http_timeout（60s）会让 20GB 文件在
 # 150MB/s 的机械盘上"其实已经成功、却在 B 侧报成失败"——日志和事实相反。
 # 取 50MB/s 作为"慢盘 + 同时有别的 IO"的保守值：20GB 算出约 470s，仍在
-# deploy/nginx 里 /internal/ 的 proxy_read_timeout（600s）以内；调大 A 侧的
+# deploy/nginx 里 /internal/ 的 proxy_read_timeout（600s）以内；调大平台侧
 # max_file_bytes 时要同步调那个值，否则 B 拿到的会是代理断开而不是它的超时。
 SLOW_DISK_BYTES_PER_SECOND = 50 * 1024 * 1024
 COMPLETE_BASE_TIMEOUT = 60.0
@@ -174,7 +179,7 @@ class UploadManager:
         if self._client is None:
             self._client = httpx.AsyncClient(
                 base_url=self.config.http_base,
-                headers={"Authorization": f"Bearer {self.config.token}"},
+                headers=self.config.auth_headers(),
                 timeout=httpx.Timeout(self.config.http_timeout, connect=self.config.open_timeout),
                 verify=self.config.verify_tls,
                 follow_redirects=False,
@@ -364,7 +369,8 @@ class UploadManager:
     # --- HTTP -----------------------------------------------------------
 
     async def _fetch_status(self, job: UploadJob) -> dict[str, Any]:
-        response = await self._request("GET", f"/internal/uploads/{job.upload_id}/status")
+        url = UPLOAD_STATUS_PATH.format(upload_id=job.upload_id)
+        response = await self._request("GET", url)
         if response.status_code == 404:
             raise UploadCancelled
         self._raise_for_status(response, "查询上传状态")
@@ -378,7 +384,7 @@ class UploadManager:
             progress.sent_bytes += sum(len(chunk) for _index, chunk in batch)
 
     async def _put_chunk(self, job: UploadJob, index: int, chunk: bytes) -> None:
-        url = f"/internal/uploads/{job.upload_id}/chunks/{index}"
+        url = UPLOAD_CHUNK_PATH.format(upload_id=job.upload_id, index=index)
         last_error: object = None
 
         for attempt in range(RETRY_ATTEMPTS):
@@ -406,7 +412,7 @@ class UploadManager:
     async def _complete(self, job: UploadJob, sha256_hex: str) -> None:
         response = await self._request(
             "POST",
-            f"/internal/uploads/{job.upload_id}/complete",
+            UPLOAD_COMPLETE_PATH.format(upload_id=job.upload_id),
             json={"sha256": sha256_hex},
             timeout=self._complete_timeout(job.total_size),
         )

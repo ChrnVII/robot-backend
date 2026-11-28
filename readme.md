@@ -192,6 +192,34 @@ DSN：后端 `ROBOT_DATABASE_URL`；控制、感知、同步分别支持
 **本后端应与前端（`frontend/`，Vue 工作台）部署在同一台主机上。** 
 
 
+### 云端接入（cloud-agent）
+
+云端已从独立项目 `robot-monitor` 并入 `tingfeng` 平台（多租户、平台账号体系）。
+cloud-agent 的协议帧、命令集、状态字段都不变，变的只有地址与注册参数：
+
+| 用途 | 平台端点 |
+| --- | --- |
+| 健康检查（取 `instance_id`） | `GET /api/inspection-robot/health` |
+| 注册 / 自助轮换 | `POST /internal/inspection-robot/enroll` |
+| 轮询审批、领取凭据 | `GET /internal/inspection-robot/enroll/{pending_id}` |
+| 上传状态 | `GET /internal/inspection-robot/uploads/{code}/status` |
+| 上传分片 / 完成 | `PUT /internal/inspection-robot/uploads/{code}/chunks/{n}`、`POST .../complete` |
+| 事件批量上报 | `POST /internal/inspection-robot/events` |
+| 快照回传 | `POST /internal/inspection-robot/snapshot/{command_id}` |
+| 控制通道 / 媒体上行 | `WS /ws/inspection-robot/agent`、`/ws/inspection-robot/agent/media` |
+
+配置项（优先级：命令行 > 环境变量 > TOML > 默认值）：
+
+- `server`（`--server` / `ROBOT_CLOUD_AGENT_SERVER`）：HTTP 根，例如 `https://域名`；
+- `tenant_code`（`--tenant-code` / `ROBOT_CLOUD_AGENT_TENANT_CODE`）：**企业编号**，
+  平台登录时也用它；注册与轮换都必须带，为空会在发请求前被本地拦下；
+- `ws_base`（`--ws-base` / `ROBOT_CLOUD_AGENT_WS_BASE`）：WS 根，留空即与 `server`
+  同源同前缀；只有 HTTP 与 WS 前缀不同（例如 `/internal/` 与 `/ws/` 分开）时才要填。
+
+```bash
+.venv/bin/python -m app.cloud_agent --server https://inspection.example.com --tenant-code acme
+```
+
 ## 边界与后续
 
 - 旧工程的 robot-api 过渡进程与 Flask legacy 兼容层不在本仓库范围（对外 API 由本后端承担）；
@@ -209,6 +237,11 @@ uv run pytest                    # 全部（robot_core 用例 + 后端用例）
 uv run pytest tests/backend -v   # 后端接口/契约/WS/鉴权
 uv run pytest tests/robot_core   # 机器人内核（租约/安全/存储/巡检/同步）
 ```
+
+`tests/cloud_agent` 的协议契约直接读平台仓库
+`tingfeng/contracts/inspection-robot/protocol-frames.json`（可用 `INSPECTION_ROBOT_CONTRACT_FILE`
+指到别处），并逐字节比对平台侧 `protocol.py`（可用 `INSPECTION_ROBOT_PROTOCOL` 覆盖）。
+平台仓库不在同级目录时这两处会显式 skip 并打印原因，不会静默跳过。
 
 覆盖：封套与 TraceId、网关全接口、命令幂等与急停副作用、检测分页（真实 PostgreSQL 联调）、
 工作台 CRUD 与版本冲突、鉴权全流程、WebSocket 四通道与非法 ID、UDS 协议（Linux）、

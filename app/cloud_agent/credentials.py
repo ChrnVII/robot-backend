@@ -1,6 +1,6 @@
-"""B 侧的本地凭据，按 A 分开存。
+"""B 侧的本地凭据，按平台（地址 + 企业编号）分开存。
 
-**一个 A 一个文件。** 注册一次之后，server / token / agent_id / root 都落在
+**一个平台一个文件。** 注册一次之后，server / token / agent_id / root 都落在
 对应的槽里，之后启动不需要任何参数。
 
 布局：
@@ -8,23 +8,25 @@
 ```
 .cloud-agent/
   agents/
-    files.example.com-a1b2c3d4.json     # 每个 A 一份，内容是 server/token/agent_id
-    backup.lan:8443-9f8e7d6c.json
-  current                               # 最近一次成功使用的 A（规范化地址）
+    files.example.com-a1b2c3d4.json     # 每个平台一份，内容是 server/token/agent_id
+    files.example.com-acme-9f8e7d6c.json # 同一域名下另一家企业，独立一份
+    backup.lan:8443-7d6c5b4a.json
+  current                               # 最近一次成功的平台地址（规范化地址）
 ```
 
-文件名带主机名是给人看的：`ls` 一眼就知道这台机器认过几个 A、分别是哪台。
-真正决定"是不是同一个 A"的是后面那 8 位 hash——它算的是**规范化之后的地址**
-（`http_base`：统一 http/https、去掉尾斜杠和 `/ws/agent`），所以
-`https://a.com`、`https://a.com/`、`wss://a.com/ws/agent` 落在同一个槽里。
+文件名带主机名（和企业编号）是给人看的：`ls` 一眼就知道这台机器认过几个平台、
+分别是哪家。真正决定"是不是同一个槽"的是后面那 8 位 hash——它算的是**企业编号
++ 规范化之后的地址**（`http_base`：统一 http/https、只去尾斜杠，不再切 WS 路径），
+所以 `https://a.com`、`https://a.com/` 落在同一个槽里；同一域名下不同企业编号
+则分开存，互不覆盖。
 
 **为什么不是一个文件里放 `{"agents": {...}}`：** 那是读-改-写。进程重启
 的窗口里正好有人手动跑了一次 `--server 另一个`，后写的会把先写的那份覆盖掉，
-代价是另一台 A 上那台节点凭空消失，且没有任何报错。一槽一文件没有这个窗口，
+代价是另一个平台上那台节点凭空消失，且没有任何报错。一槽一文件没有这个窗口，
 删一个槽就是 `rm` 一个文件，运维直觉也不用改。
 
-**这不等于同时连多台 A。** 一个进程仍然只连一台，这里解决的只是"记住去过哪几
-台、下次别把自己当成陌生机器"。
+**这不等于同时连多个平台。** 一个进程仍然只连一个，这里解决的只是"记住去过哪几
+家、下次别把自己当成陌生机器"。
 
 文件权限 0600，目录 0700 —— 它们等价于一份长期口令，不能让同组用户读到。
 
@@ -61,9 +63,12 @@ class Credentials:
     agent_id: str
     root: str | None = None
     name: str | None = None
-    # 这台 A 的身份。地址会变（换域名/IP），instance_id 不会，所以换地址时
-    # 靠它认出"还是那一台"，而不是把人当成新机器重新注册一遍。
+    # 这个平台实例的身份。地址会变（换域名/IP），instance_id 不会，所以换地址时
+    # 靠它认出"还是同一个"，而不是把人当成新机器重新注册一遍。
     instance_id: str | None = None
+    # 企业编号。同一域名下可能有多家企业，槽键必须带上它，否则两家会互相覆盖，
+    # 表现是"切换企业后凭据被另一家的 token 顶掉"，且不会有任何报错。
+    tenant_code: str = ""
 
 
 # --- 位置 ---------------------------------------------------------------
@@ -88,11 +93,11 @@ def current_path(config: AgentConfig) -> Path:
 
 
 def canonical_server(server: str) -> str:
-    """把同一个 A 的不同写法归一成同一个字符串。
+    """把同一个平台的地址的不同写法归一成同一个字符串。
 
     直接复用 `AgentConfig.http_base`，而不是在这里重写一遍 scheme / 尾斜杠的
-    规则——那是配置层已经测过的东西（`tests/test_config.py`），抄一份出来
-    迟早两边不一致。
+    规则——那是配置层已经测过的东西（`tests/test_cloud_agent_config.py`），抄一份
+    出来迟早两边不一致。
     """
     text = (server or "").strip()
     if not text:
@@ -103,22 +108,33 @@ def canonical_server(server: str) -> str:
         return text.rstrip("/")
 
 
-def server_key(server: str) -> str:
-    return hashlib.sha256(canonical_server(server).encode("utf-8")).hexdigest()[:8]
+def server_key(server: str, tenant_code: str = "") -> str:
+    """槽键：地址 + 企业编号。
+
+    企业编号参与计算，是为了"同一域名、不同企业"能各存一份。没给企业编号时
+    仍然按老规则算（只有地址），老槽文件因此还能读出来。
+    """
+    tenant = (tenant_code or "").strip()
+    seed = f"{tenant}\n{canonical_server(server)}" if tenant else canonical_server(server)
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
 
 
 def same_server(left: str, right: str) -> bool:
     return canonical_server(left) == canonical_server(right)
 
 
-def _slot_name(server: str) -> str:
+def _slot_name(server: str, tenant_code: str = "") -> str:
     canonical = canonical_server(server)
     host = _UNSAFE.sub("_", canonical.split("://", 1)[-1])[:48] or "server"
-    return f"{host}-{server_key(server)}.json"
+    tenant = _UNSAFE.sub("_", (tenant_code or "").strip())[:24]
+    # 文件名带企业编号是给人看的：`ls` 一眼能分清同一域名下是哪一家。
+    label = f"{host}-{tenant}" if tenant else host
+    return f"{label}-{server_key(server, tenant_code)}.json"
 
 
-def slot_path(config: AgentConfig, server: str) -> Path:
-    return slots_dir(config) / _slot_name(server)
+def slot_path(config: AgentConfig, server: str, tenant_code: str | None = None) -> Path:
+    tenant = config.tenant_code if tenant_code is None else tenant_code
+    return slots_dir(config) / _slot_name(server, tenant)
 
 
 # --- 读写 ---------------------------------------------------------------
@@ -162,6 +178,7 @@ def _read(path: Path) -> Credentials | None:
         root=data.get("root") if isinstance(data.get("root"), str) else None,
         name=data.get("name") if isinstance(data.get("name"), str) else None,
         instance_id=data.get("instance_id") if isinstance(data.get("instance_id"), str) else None,
+        tenant_code=data.get("tenant_code") if isinstance(data.get("tenant_code"), str) else "",
     )
 
 
@@ -212,7 +229,7 @@ def stored_slots(config: AgentConfig) -> list[Credentials]:
 
 
 def known_servers(config: AgentConfig) -> list[str]:
-    """这台机器认过的所有 A 的地址（规范化之后）。给报错信息用，也用来自查。"""
+    """这台机器认过的所有平台地址（规范化之后）。给报错信息用，也用来自查。"""
     servers = [canonical_server(item.server) for item in stored_slots(config)]
     return sorted(dict.fromkeys(servers))
 
@@ -222,13 +239,13 @@ def load(config: AgentConfig) -> Credentials | None:
 
     顺序是"越明确越优先"，没有一步会猜：
 
-    1. 命令行给了 `--server`：只认这个地址的槽。**不会**退回去用别的 A 的
-       token —— 那样只会换来一次 4401 和一句看不懂的报错。
+    1. 命令行给了 `--server`：只认这个地址（+ 当前企业编号）的槽。**不会**退回
+       去用别的平台的 token —— 那样只会换来一次 4401 和一句看不懂的报错。
     2. 没给：用 `current` 指向的那个（最近一次成功的）。
-    3. `current` 丢了但只有一个槽：用它。
+    3. `current` 丢了但只有一个槽（且企业编号对得上）：用它。
 
     有多个槽又没有 `current` 时返回 None，由调用方要求显式指定，而不是替用户挑
-    一台 —— 猜错的话，那台 A 上会凭空多出一台同名节点。
+    一台 —— 猜错的话，那个平台上会凭空多出一台同名节点。
     """
     explicit = (config.server or "").strip()
     if explicit:
@@ -241,7 +258,11 @@ def load(config: AgentConfig) -> Credentials | None:
             return stored
         logger.warning("current 指向 %s，但对应的凭据文件不见了", pointer)
 
+    tenant = (config.tenant_code or "").strip()
     slots = [c for c in (_read(path) for path in _slot_files(config)) if c is not None]
+    if tenant:
+        # 配了企业编号就只在这个企业的槽里挑，否则会拿到别家的 token 去连。
+        slots = [c for c in slots if (c.tenant_code or "").strip() == tenant]
     if len(slots) == 1:
         return slots[0]
 
@@ -249,12 +270,13 @@ def load(config: AgentConfig) -> Credentials | None:
 
 
 def save(config: AgentConfig, credentials: Credentials) -> Path:
-    """写进这台 A 自己的槽，并把 `current` 指过去。"""
+    """写进这个平台（地址 + 企业编号）自己的槽，并把 `current` 指过去。"""
     server = (credentials.server or "").strip()
     if not server:
         raise ValueError("凭据里没有 server，不知道该存进哪个槽")
 
-    path = slot_path(config, server)
+    tenant = (credentials.tenant_code or config.tenant_code or "").strip()
+    path = slot_path(config, server, tenant)
     payload = json.dumps(asdict(credentials), ensure_ascii=False, indent=2) + "\n"
     _write_secret(path, payload)
 
@@ -267,13 +289,13 @@ def save(config: AgentConfig, credentials: Credentials) -> Path:
     return path
 
 
-def forget_slot(config: AgentConfig, server: str) -> None:
-    """删掉某一台 A 的槽，不碰别的（`clear()` 会连 current 一起收拾）。"""
-    _unlink(slot_path(config, server))
+def forget_slot(config: AgentConfig, server: str, tenant_code: str | None = None) -> None:
+    """删掉某个平台（地址 + 企业编号）的槽，不碰别的。"""
+    _unlink(slot_path(config, server, tenant_code))
 
 
 def clear(config: AgentConfig) -> None:
-    """忘掉一台 A（有 `--server` 就忘那台，否则忘 current 指向的那台）。"""
+    """忘掉一个平台（有 `--server` 就忘那台，否则忘 current 指向的那台）。"""
     explicit = (config.server or "").strip() or _current_server(config) or ""
 
     if explicit:

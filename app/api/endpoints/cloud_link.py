@@ -42,6 +42,8 @@ router = APIRouter()
 # 线上 camelCase -> cloud-agent 配置文件的 snake_case
 _CONFIG_FIELDS = {
     "server": "server",
+    "wsBase": "ws_base",
+    "tenantCode": "tenant_code",
     "root": "root",
     "name": "name",
     "heartbeatInterval": "heartbeat_interval",

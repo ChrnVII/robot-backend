@@ -16,6 +16,9 @@
 #   BACKEND_PORT     后端端口（默认 8100）
 #   ROBOT_CLOUD_AGENT_ENABLED  true|false（默认 true；false 时不启动 cloud-agent）
 #   ROBOT_CLOUD_AGENT_CONFIG   cloud-agent 配置（默认 configs/cloud-agent.toml）
+#   ROBOT_CLOUD_AGENT_SERVER / _TENANT_CODE / _WS_BASE
+#                              cloud-agent 的平台地址、企业编号、WS 根；来自 robot.env，
+#                              由子进程直接读取（也可写进 TOML 或 --server/--tenant-code 参数）
 #
 # 所有 Python 进程共用同一个 .venv：cloud-agent 已并入 app/cloud_agent，
 # 一次 uv sync 装齐依赖，用 `python -m app.cloud_agent` 作为独立进程启动。

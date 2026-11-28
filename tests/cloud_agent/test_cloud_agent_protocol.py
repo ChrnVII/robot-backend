@@ -1,7 +1,11 @@
 """协议契约测试（B 端）。
 
-与 server 那份是同一套检查，只是路径与导入不同：两端都读仓库根的
-`contract/protocol-frames.json`，而且要求两份 `protocol.py` 逐字节一致。
+与平台那份是同一套检查，只是路径与导入不同：两端都读平台仓库的
+`contracts/inspection-robot/protocol-frames.json`，而且要求两份 `protocol.py`
+逐字节一致。
+
+平台侧文件不在时明确 skip 并说清楚原因（以及用哪个环境变量指过去），
+不静默跳过——否则 CI 上少跑一组关键断言也不会有人发现。
 """
 
 from __future__ import annotations
@@ -23,15 +27,28 @@ from app.cloud_agent.protocol import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CONTRACT_PATH = REPO_ROOT / "tests" / "contracts" / "protocol-frames.json"
+#: 平台契约样例（唯一事实来源）。可用 INSPECTION_ROBOT_CONTRACT_FILE 覆盖。
+CONTRACT_PATH = Path(
+    os.environ.get(
+        "INSPECTION_ROBOT_CONTRACT_FILE",
+        REPO_ROOT.parent.parent
+        / "tingfeng"
+        / "contracts"
+        / "inspection-robot"
+        / "protocol-frames.json",
+    )
+)
 OWN_COPY = REPO_ROOT / "app" / "cloud_agent" / "protocol.py"
-# server 在另一个仓库。本地开发目录里通常是兄弟目录；CI 用环境变量指过去，
-# 指不到就跳过源码比对（黄金样例仍会跑）。
+#: 平台侧实现。本地开发目录里通常是兄弟目录；CI 用环境变量指过去。
 SERVER_COPY = Path(
     os.environ.get(
-        "ROBOT_MONITOR_PROTOCOL",
-        REPO_ROOT.parent.parent / "robot-monitor" / "server" / "backend" / "src"
-        / "robot_monitor_server" / "protocol.py",
+        "INSPECTION_ROBOT_PROTOCOL",
+        REPO_ROOT.parent.parent
+        / "tingfeng"
+        / "backend"
+        / "app"
+        / "inspection_robot"
+        / "protocol.py",
     )
 )
 
@@ -39,7 +56,13 @@ pytestmark = pytest.mark.no_database
 
 
 if not CONTRACT_PATH.is_file():
-    pytest.skip(f"契约样例不存在：{CONTRACT_PATH}（只部署一端时会跳过）", allow_module_level=True)
+    pytest.skip(
+        f"平台契约样例不存在：{CONTRACT_PATH}。"
+        "只部署机器人一侧时会跳过；"
+        "把 INSPECTION_ROBOT_CONTRACT_FILE 指到 "
+        "tingfeng/contracts/inspection-robot/protocol-frames.json 后重跑。",
+        allow_module_level=True,
+    )
 
 CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 FRAMES = CONTRACT["frames"]
@@ -48,17 +71,40 @@ FRAME_IDS = [case["name"] for case in FRAMES]
 
 def test_protocol_copy_is_identical():
     if not SERVER_COPY.is_file():
-        pytest.skip("server 不在同级目录（独立部署场景），跳过源码比对")
+        pytest.skip(
+            f"平台侧 protocol.py 不存在：{SERVER_COPY}。"
+            "本轮跳过逐字节比对（黄金样例仍然会跑）；"
+            "把 INSPECTION_ROBOT_PROTOCOL 指到 "
+            "tingfeng/backend/app/inspection_robot/protocol.py 后重跑。"
+        )
 
     assert OWN_COPY.read_bytes() == SERVER_COPY.read_bytes(), (
-        "agent 与 server 的 protocol.py 已经不一致。改协议时两边要一起改，"
-        "或者先把 contract/protocol-frames.json 改对再同步两份实现。"
+        "机器人侧与平台侧的 protocol.py 已经不一致。改协议时两边要一起改，"
+        "或者先把 contracts/inspection-robot/protocol-frames.json 改对再同步两份实现。"
     )
 
 
 def test_contract_version_matches_code():
     assert CONTRACT["protocol_version"] == PROTOCOL_VERSION
     assert CONTRACT["max_frame_bytes"] == MAX_FRAME_BYTES
+
+
+def test_contract_covers_every_command_the_platform_sends():
+    """18 个黄金帧里必须覆盖平台会下发的全部 camera 命令（含 preset.list / stream.stop）。
+
+    这条断言是为了防止契约文件悄悄退回旧版本（旧源只有 16 个帧）。
+    """
+    used = {case["frame"].get("command") for case in FRAMES}
+    expected = {
+        CommandName.CAMERA_STREAM_START.value,
+        CommandName.CAMERA_STREAM_STOP.value,
+        CommandName.CAMERA_PTZ.value,
+        CommandName.CAMERA_PRESET_LIST.value,
+        CommandName.CAMERA_PRESET_GOTO.value,
+        CommandName.CAMERA_SNAPSHOT.value,
+    }
+    assert expected <= used
+    assert len(FRAMES) >= 18
 
 
 @pytest.mark.parametrize("case", FRAMES, ids=FRAME_IDS)
