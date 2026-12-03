@@ -38,9 +38,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="${BACKEND_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 
-# 前端仓库默认取后端仓库的同级目录。机器人上两个仓库的目录名并不统一
-# （本机是 robot-frontend，机器上可能叫 frontend），按候选名依次探测，
-# 找不到再退回 robot-frontend 让后面的检查给出明确报错。
+# 前端仓库默认取后端仓库的同级目录。两边的目录名并不统一：
+# 本机是 robot-backend / robot-frontend，机器人上是 ~/workspace/robot/backend + frontend，
+# 所以按候选名依次探测，找不到再退回 robot-frontend 让后面的检查给出明确报错。
 if [ -z "${FRONTEND_DIR:-}" ]; then
   for _candidate in robot-frontend frontend frontend-re; do
     if [ -d "$BACKEND_DIR/../$_candidate" ]; then
