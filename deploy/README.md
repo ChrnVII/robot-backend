@@ -64,6 +64,41 @@ deploy/quick_start_up.sh restart
 → cloud-agent → backend（等待 `healthz` 的 `coreStatus=ok`）。
 重复绑定活跃 socket 会报错，无法替换正在工作的实例。
 
+### 一键：后端 + 前端（开发期）
+
+前端仓库（默认 `../robot-frontend`）与后端同机时，`deploy/dev_up.sh` 一次把两边拉起来。
+**`start` 每次都会先停一次再起**（`quick_start_up.sh start` 遇到已在跑的组件会跳过，
+不先停就等于还在跑旧代码），所以它同时就是「重启」。
+
+```bash
+bash deploy/dev_up.sh                 # = start：先停，再起后端 7 进程 + 前端 pnpm dev
+bash deploy/dev_up.sh start           # 同上
+bash deploy/dev_up.sh start --all     # 停的时候连「未受管残留进程」一起收，再启动
+bash deploy/dev_up.sh start --no-backend    # 只重启前端
+bash deploy/dev_up.sh start --no-frontend   # 只重启后端
+
+bash deploy/dev_up.sh stop            # 停前端 + 停后端（只停自己托管的实例）
+bash deploy/dev_up.sh stop --all      # 连同「进程在跑但没有 pidfile」的残留一起停
+bash deploy/dev_up.sh status          # 前端进程/端口 + 后端各组件状态
+bash deploy/dev_up.sh logs            # 跟随前端日志（后端仍看 logs/<组件>.log）
+```
+
+旧写法仍可用：`up` = `start`，`down` = `stop`，`restart` = `start`。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `BACKEND_DIR` | 本脚本上一级 | 后端仓库根 |
+| `FRONTEND_DIR` | 自动探测 | 依次找同级的 `robot-frontend` / `frontend` / `frontend-re`，都没有才报错；也可以直接指定绝对路径 |
+| `BACKEND_PORT` | `8100` | 透传给 `quick_start_up.sh` |
+| `FRONTEND_PORT` | `5173` | 需与 `vite.config.js` 的 `server.port` 一致 |
+| `FRONTEND_PM` | `pnpm` | 没装 pnpm 时回退 `npm run dev` |
+
+前端日志 `logs/frontend.log`（超 5MB 轮转为 `.1`），pid 在 `run/frontend.pid`；
+启动用 `setsid`，`stop` 按进程组一次收干净，不留孤儿 node。
+脚本本身不写 `/etc`、不 sudo；PostgreSQL 没起时只提示 `sudo systemctl start postgresql`，
+不会替你动系统服务。从 Windows 拷过来若报 `$'\r': command not found`，先
+`sed -i 's/\r$//' deploy/dev_up.sh`。
+
 ## cloud-agent（云端接入）
 
 已并入 `app/cloud_agent`，作为**后台服务进程**运行——和 `inspection-worker`、`robot-core`
