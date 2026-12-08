@@ -84,6 +84,35 @@ async def inspection_file(
     return FileResponse(target, media_type=mime_for(target.name), filename=target.name)
 
 
+@router.get("/inspections/{task_run_id}/cameras/{camera_id}/frame", tags=["inspection"])
+async def inspection_frame(
+    task_run_id: str,
+    camera_id: str,
+    inspection: InspectionService = Depends(get_inspection_service),
+):
+    """该路「最新一帧」JPEG，给检测页帧墙与采集页的降级预览用。
+
+    文件由 worker 覆盖写（``<cam>/.live/latest.jpg``），这里只做直出：
+    8 路 × 1–2 fps 若每次走 IPC 取图，代价远高于读一个已经编码好的文件。
+    帧图恒为带框图（没有目标时就是原帧），不再区分 annotated。
+    """
+    from fastapi.responses import FileResponse
+
+    from app.common.exceptions import AppError
+
+    ensure_id(task_run_id)
+    ensure_camera_id(camera_id)
+    directory = await _task_directory(inspection, task_run_id)
+    target = directory / camera_id / ".live" / "latest.jpg"
+    if not target.is_file():
+        raise AppError("该路暂无实时帧（任务未开始或已结束）", code="FRAME_NOT_FOUND", status_code=404)
+    return FileResponse(
+        target,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+
+
 @router.get("/inspections/{task_run_id}/detections", tags=["inspection"])
 async def inspection_detections(
     request: Request,

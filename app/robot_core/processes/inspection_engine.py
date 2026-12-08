@@ -1,4 +1,4 @@
-"""Main-stream remux recording; sub-stream preview and sampled CPU inference."""
+"""主码流转封装录像 / 子码流取帧；帧检测模式只出结果图，不落视频。"""
 from __future__ import annotations
 import argparse
 import logging
@@ -14,14 +14,18 @@ from app.robot_core.common.config import PlatformConfig, load_config
 from app.robot_core.common import new_id
 from app.robot_core.contracts import InferenceRequest
 from app.robot_core.inference import InferenceRuntime, build_configured_adapters, default_capability
+from app.robot_core.inspection.frames import FrameEvidenceWriter, frame_settings
 from app.robot_core.inspection.output import InspectionOutput
-from app.robot_core.inspection.paths import camera_video_path, task_directory
+from app.robot_core.inspection.paths import camera_results_dir, camera_video_path, task_directory
 from app.video.pipeline import CameraBroadcaster, FrameSlot
 from app.video.codec import Timeline
 from app.video.reader import RtspStreamReader
 from app.video.inspection_recorder import InspectionRecorder
 
 logger = logging.getLogger(__name__)
+
+#: inference = 边录边检测；passthrough = 只录像；frames = 只取帧检测并出结果图。
+PIPELINES = {'inference', 'passthrough', 'frames'}
 
 def _camera_config(
     config: PlatformConfig, mode: str, camera_ids: Sequence[str] | None = None,
@@ -74,6 +78,18 @@ class InspectionFrameSlot(FrameSlot):
         timing = self.channel.arrival_timestamp(arrived_at)
         timing.update(src_pts=src_pts_ms, detection_session=self.reader.sessions)
         super().put((frame, timing), pts_ms, src_pts_ms)
+
+
+class FrameTimingChannel:
+    """frames 模式没有主码流：没有可换算的视频时间轴，只保留到达时刻语义。
+
+    ``InspectionFrameSlot`` 需要 ``arrival_timestamp``；录像模式由 RecordingChannel 提供
+    （把主码流 PTS 折算到宿主时钟）。这里如实返回「无视频时间轴」，不去伪造一个。
+    """
+
+    def arrival_timestamp(self, arrived_at, max_age=1.0):
+        return dict(video_pts=None, session=None, track_index=None,
+                    video_time_basis='host_arrival_estimate')
 
 
 def camera_url(values, *, detection=False):
@@ -198,25 +214,32 @@ def _reader_alive(reader, now, window=2.0):
 
 
 def _camera_recovered(main, sub, now, window=2.0):
-    """恢复判定要看到真的出帧：只收到包、解不出帧的流仍然不能用于检测。"""
-    if not (main.keyframes_rx and sub.keyframes_rx):
+    """恢复判定要看到真的出帧：只收到包、解不出帧的流仍然不能用于检测。
+
+    ``main`` 为 None 表示 frames 模式（没有主码流），只看子码流。
+    """
+    if main is not None and not main.keyframes_rx:
+        return False
+    if not sub.keyframes_rx:
         return False
     if sub.slot is not None:
         if not sub.decoded_frames or not sub.last_frame_at or now - sub.last_frame_at > window:
             return False
-    return _reader_alive(main, now, window)
+    return _reader_alive(sub if main is None else main, now, window)
 
 
 def _camera_ready(main, sub):
     """主、子码流都解出关键帧（子码流还要出帧）才算这一路可用。"""
-    if not main.keyframes_rx or not sub.keyframes_rx:
+    if main is not None and not main.keyframes_rx:
+        return False
+    if not sub.keyframes_rx:
         return False
     return not (sub.slot is not None and not sub.decoded_frames)
 
 
 def _missing_roles(main, sub):
     roles = []
-    if not main.keyframes_rx:
+    if main is not None and not main.keyframes_rx:
         roles.append('main')
     if not sub.keyframes_rx or (sub.slot is not None and not sub.decoded_frames):
         roles.append('sub')
@@ -267,9 +290,14 @@ def _require_capability(runtime, capability):
 
 def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline='inference',
         capability=None, stop_event=None, status_callback=None, camera_ids=None,
-        inference_runtime=None, output_directory=None, preview=None, task_name='巡检'):
-    if pipeline not in {'inference', 'passthrough'}:
-        raise ValueError('pipeline must be inference or passthrough')
+        inference_runtime=None, output_directory=None, preview=None, task_name='巡检',
+        persist=None, live_frames=False):
+    if pipeline not in PIPELINES:
+        raise ValueError('pipeline must be inference, passthrough or frames')
+    # frames 模式不录像：不建 recorder、不开主码流。live_frames 让只录像的任务也解码出帧，
+    # 给「浏览器不支持 WebCodecs」时的 1 fps 帧图兜底用（否则 passthrough 根本不解码）。
+    records_video = pipeline != 'frames'
+    need_slots = pipeline in {'inference', 'frames'} or bool(live_frames)
     # 任务没指定能力时用配置里的默认能力；两者都没有才回落历史默认，保持旧调用可用。
     capability = str(capability or default_capability(config) or 'heat_stress_detection').strip()
     cameras = _camera_config(config, mode, camera_ids)
@@ -287,18 +315,34 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                   processed=0, positive=0, camera_ids=list(cameras), camera_count=len(cameras),
                   output_dir=str(directory), started_at=time.time(), camera_errors={})
     # camera_waiting 与 camera_errors 分开：前者只是"还没收到数据"，后者才是真实故障。
-    status.update(camera_waiting={}, camera_disabled={}, camera_total=len(cameras) * 2, camera_ready=0)
-    status.update(recording_stream='main', detection_stream='sub', capture_fps=capture_fps,
-                  video_time_basis='host_arrival_estimate', bbox_coordinate_space='substream_pixels')
+    status.update(camera_waiting={}, camera_disabled={},
+                  camera_total=len(cameras) * (2 if records_video else 1), camera_ready=0)
+    status.update(recording_stream='main' if records_video else None, detection_stream='sub',
+                  capture_fps=capture_fps, video_time_basis='host_arrival_estimate',
+                  bbox_coordinate_space='substream_pixels')
     output = InspectionOutput(directory, status, cameras)
-    #: 每路一个 recorder（一个单轨 MKV、一个写盘线程），互不影响。
+    #: 每路一个 recorder（一个单轨 MKV、一个写盘线程），互不影响；frames 模式没有。
     recorders: dict[str, InspectionRecorder] = {}
     readers = {}
     main_readers, sub_readers = {}, {}
     slots = {}
     channels = {key: CameraBroadcaster() for key in cameras}
     runtime = inference_runtime
-    own_runtime = runtime is None and pipeline == 'inference'
+    own_runtime = runtime is None and pipeline in {'inference', 'frames'}
+    #: frames 模式的结果图落盘器；其它模式为 None（图片只走 /media/captures 抓拍）。
+    evidence = None
+    # 单元测试的配置可能没有 robot 段；入库只用于 media_assets.robot_id，缺了不该让任务起不来。
+    robot_id = str((config.values.get('robot') or {}).get('robot_id') or '')
+    if pipeline == 'frames':
+        evidence = FrameEvidenceWriter(directory, list(cameras), frame_settings(config),
+                                       task_run_id=task_run_id, robot_id=robot_id,
+                                       capability=capability, persist=persist)
+    #: 只录像的任务在 live_frames 时也要出帧图，但不需要存结果图/入库。
+    live_writer = None
+    if evidence is None and need_slots:
+        live_writer = FrameEvidenceWriter(directory, list(cameras), frame_settings(config),
+                                          task_run_id=task_run_id, robot_id=robot_id,
+                                          capability=capability, persist=None)
     counts = dict.fromkeys(cameras, 0)
     next_detection = dict.fromkeys(cameras, 0.0)
     stale_frames = dict.fromkeys(cameras, 0)
@@ -335,12 +379,14 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     def camera_stats():
         """每路诊断指标（前端「每路指标」面板直接消费）。"""
         stats = {}
+        images = evidence.stats['imagesByCamera'] if evidence is not None else {}
         for key in cameras:
             main, sub, slot = main_readers.get(key), sub_readers.get(key), slots.get(key)
             stats[key] = dict(
                 main=main.stats() if main is not None else {},
                 sub=sub.stats() if sub is not None else {},
                 processed=counts[key],
+                images=images.get(key, 0),
                 overwritten_frames=slot.dropped if slot is not None else 0,
                 stale_frames=stale_frames[key],
                 state=('down' if key in disabled else 'live' if key in ready_cameras else 'waiting'),
@@ -349,34 +395,48 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
         return stats
 
     try:
-        if pipeline == 'inference' and own_runtime:
+        if pipeline in {'inference', 'frames'} and own_runtime:
             runtime = InferenceRuntime(build_configured_adapters(config))
             # 容错启动：某个模型权重缺失/哈希不符只让该能力不可用，其余模型照常服务。
             runtime.start(tolerant=True)
-        if pipeline == 'inference':
+        if pipeline in {'inference', 'frames'}:
             capability = _require_capability(runtime, capability)
             status['capability'] = capability
+            if evidence is not None:
+                evidence.capability = capability
         started = time.monotonic()
         startup_deadline = started + settings['camera_startup_timeout_seconds']
-        for key in cameras:
-            # 每路一个目录：<任务>/<camera>/video.mkv + inspection.json
-            recorders[key] = InspectionRecorder(camera_video_path(directory, key), [key])
+        if records_video:
+            for key in cameras:
+                # 每路一个目录：<任务>/<camera>/video.mkv + inspection.json
+                recorders[key] = InspectionRecorder(camera_video_path(directory, key), [key])
         timeline = Timeline()
-        slots = {key: InspectionFrameSlot(recorders[key].channels[key], timeline) for key in cameras}
+        if need_slots:
+            slots = {
+                key: InspectionFrameSlot(
+                    recorders[key].channels[key] if key in recorders else FrameTimingChannel(), timeline)
+                for key in cameras
+            }
         if preview:
             preview.bind(task_run_id, channels)
         for key in cameras:
             timeout_us = int(float(cameras[key].get('timeout_seconds', 5)) * 1_000_000)
-            main_readers[key] = RtspStreamReader(urls[key][0], None, stop_event=stop,
-                recorder=recorders[key].channels[key], timeout_us=timeout_us)
+            if records_video:
+                main_readers[key] = RtspStreamReader(urls[key][0], None, stop_event=stop,
+                    recorder=recorders[key].channels[key], timeout_us=timeout_us)
+                readers[f'{key}/main'] = main_readers[key]
             sub_readers[key] = RtspStreamReader(urls[key][1], channels[key], stop_event=stop,
-                slot=slots[key] if pipeline == 'inference' else None, timeout_us=timeout_us,
+                slot=slots.get(key), timeout_us=timeout_us,
                 decode_threads=settings['decode_threads'], timeline=timeline)
-            slots[key].reader = sub_readers[key]
-            readers[f'{key}/main'] = main_readers[key]
+            if key in slots:
+                slots[key].reader = sub_readers[key]
             readers[f'{key}/sub'] = sub_readers[key]
             channels[key].bind_timeline(timeline.t0_epoch_ms)
-        for reader in [*main_readers.values(), *sub_readers.values()]:
+        # 主码流先起、子码流后起：子码流出帧时录像通常已经建好模板，
+        # 检测记录里的 recording_size 才有值（反过来的话前几帧会是 0×0）。
+        for reader in main_readers.values():
+            reader.start()
+        for reader in sub_readers.values():
             reader.start()
 
         while True:
@@ -401,7 +461,7 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
 
             # ---------- 每路健康判定：就绪 / 恢复 / 掉线 ---------- #
             for key in cameras:
-                main, sub = main_readers[key], sub_readers[key]
+                main, sub = main_readers.get(key), sub_readers[key]
                 if key in disabled:
                     # 拉流线程会一直重连；连续健康一小段时间后才允许回到检测。
                     # 要求「持续」是为了避免抖动流反复启用/停用刷日志。
@@ -417,8 +477,8 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                     else:
                         recovered_since.pop(key, None)
                     continue
-                if main.fatal or sub.fatal:
-                    disable_camera(key, f'拉流不可用（{main.fatal or sub.fatal}）')
+                if (main is not None and main.fatal) or sub.fatal:
+                    disable_camera(key, f'拉流不可用（{(main.fatal if main is not None else None) or sub.fatal}）')
                     continue
                 if key not in ready_cameras:
                     if _camera_ready(main, sub):
@@ -429,7 +489,8 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                         disable_camera(key, f'启动超时（{roles} 无数据）')
                     continue
                 stalled = [role for role, reader in (('main', main), ('sub', sub))
-                           if (progress := progress_of(key, reader)) and now - progress > stall_timeout]
+                           if reader is not None
+                           and (progress := progress_of(key, reader)) and now - progress > stall_timeout]
                 if stalled:
                     disable_camera(key, f'{"/".join(stalled)} 持续无有效视频，重连超时')
 
@@ -462,7 +523,10 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                 if (stop_event is not None and stop_event.is_set()) or (
                         duration_seconds > 0 and time.monotonic() - started >= duration_seconds):
                     break
-                item = slots[key].take(timeout=0)
+                slot = slots.get(key)
+                if slot is None:      # 只录像且没开帧图：没有解码帧可取
+                    continue
+                item = slot.take(timeout=0)
                 if item is None:
                     continue          # 取不到帧不占批次名额，后面的路仍有机会上车
                 consumed = True
@@ -473,18 +537,26 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                     continue
                 # Rate limit before expensive conversion/inference. Never catch up old work.
                 next_detection[key] = time.monotonic() + 1 / capture_fps
-                timing['track_index'] = recorders[key].track_indices.get(key)
+                if key in recorders:
+                    timing['track_index'] = recorders[key].track_indices.get(key)
                 image = frame.to_ndarray(format='bgr24')
                 counts[key] += 1
                 batch.append((key, image, timing, pts))
 
             if batch:
+                detecting = pipeline in {'inference', 'frames'}
                 requests = [InferenceRequest(capability=capability,
                                              asset_id=f'{key}-{counts[key]}', task_run_id=task_run_id,
                                              context={'image': image})
-                            for key, image, _, _ in batch] if pipeline == 'inference' else []
+                            for key, image, _, _ in batch] if detecting else []
                 responses = _predict(runtime, requests, stop_event) if requests else []
                 for index, (key, image, timing, pts) in enumerate(batch):
+                    if not detecting:
+                        # 只录像的任务：解码只为「浏览器不支持 WebCodecs」时的帧图兜底，
+                        # 不写检测记录，保持 passthrough 的既有语义。
+                        if live_writer is not None:
+                            live_writer.write_live(key, image, {})
+                        continue
                     result = {}
                     if requests:
                         response = responses[index] if index < len(responses) else None
@@ -501,10 +573,14 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                         result.update(model_id=response.model_id, model_version=response.model_version,
                                       model_sha256=response.model_sha256, latency_ms=response.latency_ms)
                     record = dict(camera_id=key, frame_id=counts[key], pts=pts, **timing,
-                                  w=image.shape[1], h=image.shape[0],
-                                  recording_size=list(main_readers[key].size), **result)
+                                  w=image.shape[1], h=image.shape[0], **result)
+                    if key in main_readers:
+                        record['recording_size'] = list(main_readers[key].size)
                     output.add(record)
                     channels[key].publish(dict(t='det', **record))
+                    if evidence is not None:
+                        evidence.write_live(key, image, result)
+                        evidence.consider(key, image, result, counts[key])
                     status['processed'] += 1
                     status['positive'] += bool(result.get('detections'))
 
@@ -536,6 +612,8 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                                              and key not in errors and key not in waiting)
                 status['recorded_packets'] = sum(rec.written for rec in recorders.values())
                 status['records_total'] = output.count
+                if evidence is not None:
+                    status.update(evidence.stats)
                 status['camera_stats'] = camera_stats()
                 if status_callback:
                     status_callback(dict(status))
@@ -571,11 +649,17 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                 _cleanup_failed(status, str(exc))
         status['finished_at'] = time.time()
         status['camera_files'] = {key: {
-            'video': f'{key}/video.mkv',
             'records': f'{key}/inspection.json',
             'packets': recorders[key].written if key in recorders else 0,
+            **({'video': f'{key}/video.mkv'} if records_video else
+               {'results': f'{key}/results'}),
         } for key in cameras}
         status['recorded_packets'] = sum(rec.written for rec in recorders.values())
+        if evidence is not None:
+            evidence.close()
+            status.update(evidence.stats)
+        if live_writer is not None:
+            live_writer.close()
         status['processed_by_camera'] = counts
         # 收尾时拉流线程必然报"流已结束/正在重连"，那是我们自己停的，不该留在终态里。
         status['camera_errors'] = {}

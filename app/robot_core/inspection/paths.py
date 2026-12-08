@@ -48,3 +48,13 @@ def camera_records_path(directory, camera_id):
 
 def camera_journal_path(directory, camera_id):
     return camera_directory(directory, camera_id) / '.inspection.records'
+
+
+def camera_results_dir(directory, camera_id):
+    """检测结果图目录：frames 模式只往这里写 JPEG。"""
+    return camera_directory(directory, camera_id) / 'results'
+
+
+def live_frame_path(directory, camera_id):
+    """帧墙用的最新一帧。同一个文件反复覆盖，不随任务时长增长。"""
+    return camera_directory(directory, camera_id) / '.live' / 'latest.jpg'

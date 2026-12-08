@@ -65,6 +65,8 @@ class InspectionService:
         }
         if request.capability:
             value["capability"] = request.capability
+        if request.liveFrames:
+            value["live_frames"] = True
         if request.taskRunId is not None:
             value["task_run_id"] = request.taskRunId
         if request.cameraIds:

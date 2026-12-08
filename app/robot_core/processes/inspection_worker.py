@@ -31,7 +31,7 @@ class PerceptionWorker:
         self.inspection = InspectionService(config, self._run, InspectionRunStore(self.store))
 
     def _run(self, config, **kwargs):
-        if kwargs.get("pipeline") == "inference" and self.runtime is None:
+        if kwargs.get("pipeline") in {"inference", "frames"} and self.runtime is None:
             runtime = InferenceRuntime(build_configured_adapters(config))
             try:
                 # 容错启动：坏掉的模型只让对应能力不可用，其它能力仍可出任务。
@@ -40,7 +40,12 @@ class PerceptionWorker:
                 runtime.stop()
                 raise
             self.runtime = runtime
-        return run_inspection(config, **kwargs, inference_runtime=self.runtime, preview=self.preview)
+        return run_inspection(config, **kwargs, inference_runtime=self.runtime,
+                              preview=self.preview, persist=self._persist)
+
+    def _persist(self, **kwargs):
+        """frames 模式的结果图入库：同进程直连存储，不走 IPC（引擎在 worker 线程里）。"""
+        return self.store.persist_inference_result(**kwargs)
 
     def close(self):
         self.inspection.close()

@@ -273,8 +273,10 @@ class InspectionRequestWire:
             if not isinstance(mode, str) or mode not in {"single", "four", "eight", "custom"}:
                 raise WireError("invalid mode")
             pipeline = value.get("pipeline", "inference")
-            if not isinstance(pipeline, str) or pipeline not in {"inference", "passthrough"}:
+            if not isinstance(pipeline, str) or pipeline not in {"inference", "passthrough", "frames"}:
                 raise WireError("invalid pipeline")
+            if not isinstance(value.get("live_frames", False), bool):
+                raise WireError("live_frames must be a boolean")
             capability = value.get("capability")
             if capability is not None and (not isinstance(capability, str)
                                            or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", capability)):

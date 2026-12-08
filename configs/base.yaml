@@ -69,6 +69,25 @@ inspection:
   # Grace before failing when every camera is down (0 = fail immediately).
   # A single camera failing only disables that camera; the task keeps running.
   camera_all_failed_grace_seconds: 60
+  # 检测（pipeline=frames）只出结果图，不录像。哪些帧值得存由这里决定：
+  #   event    有目标数变化才存（默认）；数量稳定期间一张不存
+  #   interval 不看目标，每路固定间隔存
+  #   all      每帧都存（仅调试，8 路约 83 GB/天）
+  frames:
+    save_policy: event
+    # event 档的可选补帧：0 = 不补；设 300 就是「数量不变也每 5 分钟留一张」。
+    event_interval_seconds: 0
+    interval_seconds: 10
+    # interval 档默认只落盘不入库：一天 6.9 万行会把媒体库与云端同步拖慢。
+    interval_register: false
+    # 原图默认不存，只留画框后的结果图；打开后磁盘量翻倍。
+    save_original: false
+    jpeg_quality: 85
+    # 单任务每日上限与磁盘保底；超了停存并在状态里报 imagesQuotaExceeded。
+    max_daily_images: 20000
+    min_free_mb: 500
+    # 帧墙刷新率（受检测频率限制：8 路时每路 1 fps）。
+    live_fps: 2
 storage:
   backend: postgresql
   # Local PostgreSQL; deployments provide ROBOT_DB_PASSWORD through the
@@ -112,7 +131,7 @@ models:
   package_root: ../model_library/packages
   allow_test_adapter: true
   # 任务未指定 capability 时用哪个模型；改这里等于改「智能检测」的默认模型。
-  default_capability: heat_stress_detection
+  default_capability: chicken_head_detection
   heat_stress:
     enabled: false
     path: ../models/hs_detect/weights/best.pt

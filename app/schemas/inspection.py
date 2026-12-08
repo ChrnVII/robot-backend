@@ -20,8 +20,11 @@ class StartInspectionRequest(BaseModel):
     taskName: str = Field(default="巡检", min_length=1, max_length=80)
     durationSeconds: float = Field(default=0.0, ge=0.0)
     cameraIds: list[CameraId] = Field(default_factory=list, max_length=8)
-    pipeline: Literal["inference", "passthrough"] = "inference"
+    # frames = 只取帧检测并出结果图（不录像）；passthrough = 只录像；inference = 边录边检测。
+    pipeline: Literal["inference", "passthrough", "frames"] = "inference"
     capability: Capability | None = None
+    # 只录像的任务默认不解码；打开后额外产出 1 fps 帧图，供不支持 WebCodecs 的浏览器兜底预览。
+    liveFrames: bool = False
 
 
 class StartVideoStreamRequest(BaseModel):

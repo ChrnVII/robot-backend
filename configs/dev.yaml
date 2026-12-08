@@ -68,6 +68,17 @@ inspection:
   # Grace before failing when every camera is down (0 = fail immediately).
   # A single camera failing only disables that camera; the task keeps running.
   camera_all_failed_grace_seconds: 60
+  # 检测只出结果图：event = 目标数变化才存；interval = 定时兜底；all = 每帧（仅调试）。
+  frames:
+    save_policy: event
+    event_interval_seconds: 0
+    interval_seconds: 10
+    interval_register: false
+    save_original: false
+    jpeg_quality: 85
+    max_daily_images: 20000
+    min_free_mb: 500
+    live_fps: 2
 storage:
   # 本地开发：指向本机 PostgreSQL 实例（生产见 hardware.yaml）。
   # ROBOT_DB_PASSWORD 通过环境变量注入；未设置时使用本地默认密码。
@@ -110,7 +121,7 @@ sync:
 models:
   package_root: ../model_library/packages
   allow_test_adapter: true
-  default_capability: heat_stress_detection
+  default_capability: chicken_head_detection
   heat_stress:
     enabled: false
     path: ../models/hs_detect/weights/best.pt

@@ -20,7 +20,7 @@ class InspectionService:
     """Controls one realtime inspection run and exposes its persisted evidence."""
 
     TERMINAL_STATES = {"completed", "stopped", "failed"}
-    PIPELINES = {"inference", "passthrough"}
+    PIPELINES = {"inference", "passthrough", "frames"}
 
     def __init__(self, config: PlatformConfig, run_function: Callable[..., Any],
                  run_store: InspectionRunStore | None = None) -> None:
@@ -95,7 +95,9 @@ class InspectionService:
             raise ValueError("task_name must contain 1 to 80 characters")
         pipeline = str(request.get("pipeline", "inference"))
         if pipeline not in self.PIPELINES:
-            raise ValueError("pipeline must be inference or passthrough")
+            raise ValueError("pipeline must be inference, passthrough or frames")
+        # 只录像的任务默认不解码；打开 live_frames 才出帧图（非安全上下文的兜底预览）。
+        live_frames = bool(request.get("live_frames", False))
         capability = request.get("capability")
         if capability is not None:
             capability = str(capability).strip()
@@ -121,6 +123,7 @@ class InspectionService:
                 "output_dir": str(output_dir),
                 "mode": mode,
                 "pipeline": pipeline,
+                "liveFrames": live_frames,
                 "capability": capability,
                 "state": "starting",
                 "processed": 0,
@@ -136,7 +139,7 @@ class InspectionService:
                 raise
             self._thread = threading.Thread(
                 target=self._run,
-                args=(task_run_id, mode, pipeline, duration_seconds, camera_ids, capability),
+                args=(task_run_id, mode, pipeline, duration_seconds, camera_ids, capability, live_frames),
                 daemon=True,
                 name=f"inspection-{task_run_id}",
             )
@@ -239,7 +242,7 @@ class InspectionService:
 
     def _run(
         self, task_run_id: str, mode: str, pipeline: str, duration_seconds: float,
-        camera_ids: tuple[str, ...], capability: str | None = None,
+        camera_ids: tuple[str, ...], capability: str | None = None, live_frames: bool = False,
     ) -> None:
         try:
             result = self._run_function(
@@ -255,6 +258,7 @@ class InspectionService:
                 camera_ids=camera_ids or None,
                 output_directory=self._active["output_dir"],
                 task_name=self._active["task_name"],
+                live_frames=live_frames,
             )
             if isinstance(result, Mapping):
                 self._update(task_run_id, mode, result)
