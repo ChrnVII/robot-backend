@@ -35,6 +35,10 @@ class SensorService:
         else:
             content, quality_state, metrics = result, "valid", {}
         extension, mime = _EXTENSIONS.get(request.media_type, (".bin", "application/octet-stream"))
+        if request.parameters.get("persist", True) is False and request.media_type in {"image", "thermal"}:
+            # 预览轮询：只要字节，不进媒体库、不留历史文件。
+            return self.media.save_preview(content, device_id=request.device_id,
+                                           media_type=request.media_type, extension=extension, mime_type=mime)
         asset = self.media.save(
             io.BytesIO(content), task_run_id=request.task_run_id,
             waypoint_id=request.waypoint_id, device_id=request.device_id,

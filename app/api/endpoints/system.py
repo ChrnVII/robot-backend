@@ -79,7 +79,7 @@ async def camera_stream(
     waypoint = "preview" if preset is None else f"preset-{preset}"
     asset = await media.capture(MediaCaptureRequest(
         taskRunId=task_run_id, waypointId=waypoint, deviceId="camera",
-        mediaType="image", parameters={},
+        mediaType="image", parameters={"persist": False},
     ))
     uri = asset.get("uri")
     if uri is None:

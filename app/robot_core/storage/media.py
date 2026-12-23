@@ -57,6 +57,30 @@ class MediaStore:
                 final.unlink()
             raise
 
+    def save_preview(self, content: bytes, *, device_id: str, media_type: str = "image",
+                     extension: str = ".jpg", mime_type: str = "image/jpeg") -> Dict[str, Any]:
+        """预览帧专用：覆盖写同一个文件，不登记 media_assets。
+
+        /api/v1/cam/stream 每轮询一次就调一次采集；若走 save() 会在媒体库里
+        堆出成千上万条 preview-* 记录和图片文件。
+        """
+        directory = self.root / "preview"
+        directory.mkdir(parents=True, exist_ok=True)
+        safe = "".join(ch for ch in str(device_id) if ch.isalnum() or ch in "-_") or "camera"
+        final = directory / f"{safe}{extension}"
+        fd, temporary_name = tempfile.mkstemp(prefix=f".{safe}-", dir=directory)
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(fd, "wb") as target:
+                target.write(content)
+                target.flush()
+            os.replace(temporary, final)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
+        return {"asset_id": f"preview-{safe}", "robot_id": self.robot_id, "uri": final.resolve().as_uri(),
+                "size_bytes": len(content), "mime_type": mime_type}
+
     def discard(self, asset: Dict[str, Any]) -> None:
         uri = str(asset["uri"])
         parsed = urlparse(uri)
