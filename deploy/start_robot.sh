@@ -41,7 +41,7 @@ if port_open "$BACKEND_PORT" && port_open "$FRONTEND_PORT"; then
   echo "服务已在运行（后端 $BACKEND_PORT / 前端 $FRONTEND_PORT），直接打开页面。"
 else
   echo "正在启动后端与前端…"
-  if ! ./deploy/dev_up.sh start; then
+  if ! bash ./deploy/dev_up.sh start; then
     echo
     echo "启动失败，查看日志: $BACKEND_DIR/logs/ 与 $BACKEND_DIR/logs/frontend.log"
     pause

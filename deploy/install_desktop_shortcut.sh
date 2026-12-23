@@ -10,7 +10,7 @@ DESKTOP_DIR="${XDG_DESKTOP_DIR:-$HOME/Desktop}"
 mkdir -p "$DESKTOP_DIR"
 TARGET="$DESKTOP_DIR/启动巡检机器人.desktop"
 
-chmod +x "$LAUNCHER" "$0" 2>/dev/null || true
+chmod +x "$LAUNCHER" "$0" "$SCRIPT_DIR/dev_up.sh" 2>/dev/null || true
 
 cat > "$TARGET" <<EOF
 [Desktop Entry]
