@@ -42,7 +42,7 @@ devices:
       - id: cam01
         enabled: true
         transport: rtsp
-        host: 192.168.136.11
+        host: 192.168.136.21
         port: 554
         path: /avstream/channel=1/stream=0.sdp
         detection_path: /avstream/channel=1/stream=1.sdp
@@ -54,7 +54,7 @@ devices:
       - id: cam02
         enabled: true
         transport: rtsp
-        host: 192.168.136.12
+        host: 192.168.136.11
         port: 554
         path: /avstream/channel=1/stream=0.sdp
         detection_path: /avstream/channel=1/stream=1.sdp
@@ -63,7 +63,7 @@ devices:
       - id: cam03
         enabled: true
         transport: rtsp
-        host: 192.168.136.13
+        host: 192.168.136.22
         port: 554
         path: /avstream/channel=1/stream=0.sdp
         detection_path: /avstream/channel=1/stream=1.sdp
@@ -72,7 +72,7 @@ devices:
       - id: cam04
         enabled: true
         transport: rtsp
-        host: 192.168.136.14
+        host: 192.168.136.12
         port: 554
         path: /avstream/channel=1/stream=0.sdp
         detection_path: /avstream/channel=1/stream=1.sdp
@@ -81,7 +81,7 @@ devices:
       - id: cam05
         enabled: true
         transport: rtsp
-        host: 192.168.136.21
+        host: 192.168.136.23
         port: 554
         path: /avstream/channel=1/stream=0.sdp
         detection_path: /avstream/channel=1/stream=1.sdp
@@ -90,7 +90,7 @@ devices:
       - id: cam06
         enabled: true
         transport: rtsp
-        host: 192.168.136.22
+        host: 192.168.136.13
         port: 554
         path: /avstream/channel=1/stream=0.sdp
         detection_path: /avstream/channel=1/stream=1.sdp
@@ -99,7 +99,7 @@ devices:
       - id: cam07
         enabled: true
         transport: rtsp
-        host: 192.168.136.23
+        host: 192.168.136.24
         port: 554
         path: /avstream/channel=1/stream=0.sdp
         detection_path: /avstream/channel=1/stream=1.sdp
@@ -108,7 +108,7 @@ devices:
       - id: cam08
         enabled: true
         transport: rtsp
-        host: 192.168.136.24
+        host: 192.168.136.14
         port: 554
         path: /avstream/channel=1/stream=0.sdp
         detection_path: /avstream/channel=1/stream=1.sdp
