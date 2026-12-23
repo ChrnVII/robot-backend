@@ -31,6 +31,21 @@ class OpenCVStreamReader:
             raise CameraCaptureError(f"stream frame capture failed: {self._safe_source()}")
         return frame
 
+    def read_latest(self, budget: float = 0.2) -> Any:
+        """读一帧后继续抽干缓冲，返回 budget 秒内的最后一帧。
+
+        常驻 RTSP 读取器按 1fps 轮询时，FFmpeg 缓冲会积压大量旧帧，
+        直接 read() 拿到的是几十秒前的画面（云台转了也看不出来）。
+        """
+        frame = self()
+        deadline = time.monotonic() + max(0.0, budget)
+        while time.monotonic() < deadline:
+            ok, nxt = self._capture.read()
+            if not ok or nxt is None:
+                break
+            frame = nxt
+        return frame
+
     def close(self) -> None:
         self._close()
 

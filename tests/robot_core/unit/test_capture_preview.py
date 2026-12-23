@@ -43,3 +43,29 @@ class PreviewCaptureTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReadLatestTest(unittest.TestCase):
+    def test_read_latest_drains_buffered_frames(self):
+        import time as _time
+        from app.robot_core.sensing.stream import OpenCVStreamReader
+
+        class FakeCapture:
+            def __init__(self):
+                self.n = 0
+
+            def read(self):
+                _time.sleep(0.01)
+                self.n += 1
+                return True, self.n
+
+            def isOpened(self):
+                return True
+
+        reader = OpenCVStreamReader.__new__(OpenCVStreamReader)
+        reader._cv2 = object()
+        reader._capture = FakeCapture()
+        reader._open = lambda cv2: None
+        frame = reader.read_latest(budget=0.05)
+        # 抽干缓冲：最后一次 read 的帧号 > 1
+        self.assertGreater(frame, 1)

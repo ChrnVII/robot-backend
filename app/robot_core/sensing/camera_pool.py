@@ -25,7 +25,8 @@ class SharedReader:
     def snapshot(self):
         with self.lock:
             if self.latest is None or time.monotonic() - self.captured_at > 1.0:
-                self.latest = self.reader()
+                latest = getattr(self.reader, "read_latest", None)
+                self.latest = latest() if callable(latest) else self.reader()
                 self.captured_at = time.monotonic()
             return self.latest
 

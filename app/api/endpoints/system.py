@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import FileResponse
 
 from app.api.deps import current_settings, get_camera_directory, get_media_service, get_robot_service
@@ -69,7 +69,7 @@ async def camera_stream(
     cameraId: str | None = Query(default=None, description="相机编号，缺省为球形摄像头"),
     media: MediaService = Depends(get_media_service),
     directory: CameraDirectoryService = Depends(get_camera_directory),
-) -> FileResponse:
+) -> Response:
     """返回一张真实 JPEG 快照（控制台预览轮询）；迁移 SystemController.cameraStream。
 
     低延迟预览（/ws/camera/preview）不可用时，前端回退到这里；两条链路互不影响。
@@ -87,7 +87,10 @@ async def camera_stream(
     path = _uri_to_path(str(uri))
     if not path.is_file():
         raise AppError("captured image is not available", code="INTERNAL_ERROR", status_code=500)
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    # 预览文件是覆盖写的：FileResponse 先 stat 再流式读，跨过覆盖瞬间会返回半张 JPEG
+    # （前端表现为「快照读取失败」）。整块读进内存再发，读到的必然是某个完整版本。
+    return Response(content=path.read_bytes(), media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
 
 
 @router.get("/cam/stream/status", tags=["system"])
