@@ -202,8 +202,23 @@ stop_backend() {
 # ---------------------------------------------------------------------- 前端
 
 ensure_frontend_deps() {
-  [ -d "$FRONTEND_DIR/node_modules" ] && return 0
-  warn "前端依赖未安装，先执行 $(frontend_pm) install …"
+  # 目录在不算装齐：刚 pull 过新依赖（如 unplugin-vue-components）时 node_modules
+  # 还是旧的，vite 会报 UNRESOLVED_IMPORT。用 package.json / 锁文件与安装标记的
+  # 时间戳比较，变了就补装。
+  local stamp="$FRONTEND_DIR/node_modules/.modules.yaml"
+  [ -f "$stamp" ] || stamp="$FRONTEND_DIR/node_modules/.package-lock.json"
+  if [ -d "$FRONTEND_DIR/node_modules" ]; then
+    if [ ! -f "$stamp" ]; then
+      return 0
+    fi
+    if [ ! "$FRONTEND_DIR/package.json" -nt "$stamp" ] \
+       && { [ ! -f "$FRONTEND_DIR/pnpm-lock.yaml" ] || [ ! "$FRONTEND_DIR/pnpm-lock.yaml" -nt "$stamp" ]; }; then
+      return 0
+    fi
+    warn "前端依赖清单有更新，先执行 $(frontend_pm) install …"
+  else
+    warn "前端依赖未安装，先执行 $(frontend_pm) install …"
+  fi
   ( cd "$FRONTEND_DIR" && "$(frontend_pm)" install )
 }
 
