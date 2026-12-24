@@ -13,8 +13,11 @@ from app.common.cameras import ptz_camera_id
 from app.robot_core.common.config import PlatformConfig, load_config
 from app.robot_core.common import new_id
 from app.robot_core.contracts import InferenceRequest
-from app.robot_core.inference import InferenceRuntime, build_configured_adapters, default_capability
+from app.robot_core.inference import (InferenceRuntime, build_configured_adapters,
+                                       capability_profile, default_capability)
 from app.robot_core.inspection.frames import FrameEvidenceWriter, frame_settings
+from app.robot_core.inspection.group_evidence import GroupEvidenceWriter, group_settings
+from app.robot_core.inspection.manifest import update_task_manifest, write_task_manifest
 from app.robot_core.inspection.output import InspectionOutput
 from app.robot_core.inspection.paths import camera_results_dir, camera_video_path, task_directory
 from app.video.pipeline import CameraBroadcaster, FrameSlot
@@ -246,6 +249,29 @@ def _missing_roles(main, sub):
     return roles
 
 
+def split_paired_detections(detections, left_width, right_width, right_height):
+    """把拼接宽图上的检测框按中心 x 拆回左右两路，坐标各自映射回本路画幅。"""
+    left, right = [], []
+    for det in detections or []:
+        bbox = det.get('bbox_xyxy') or ()
+        if len(bbox) != 4:
+            continue
+        x1, y1, x2, y2 = (float(value) for value in bbox[:4])
+        center_x = (x1 + x2) / 2.0
+        if center_x < left_width:
+            item = dict(det)
+            item['bbox_xyxy'] = [max(0.0, min(float(left_width), x1)), max(0.0, y1),
+                                 max(0.0, min(float(left_width), x2)), max(0.0, y2)]
+            left.append(item)
+        else:
+            item = dict(det)
+            item['bbox_xyxy'] = [max(0.0, x1 - left_width), max(0.0, y1),
+                                 max(0.0, min(float(right_width), x2 - left_width)),
+                                 max(0.0, min(float(right_height), y2))]
+            right.append(item)
+    return left, right
+
+
 def _predict(runtime, requests, stop_event):
     """批量推理；运行时没有批量能力（含测试替身）时退化为逐帧，且可被停止打断。"""
     batch_predict = getattr(runtime, 'predict_batch', None)
@@ -333,10 +359,25 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     evidence = None
     # 单元测试的配置可能没有 robot 段；入库只用于 media_assets.robot_id，缺了不该让任务起不来。
     robot_id = str((config.values.get('robot') or {}).get('robot_id') or '')
+    model_profile = capability_profile(config.values, capability) if pipeline == 'frames' else None
+    paired_mode = bool(model_profile and model_profile.get('inference') == 'paired'
+                       and model_profile.get('pairedInputs'))
+    group_mode = bool(model_profile and model_profile.get('saveStrategy') == 'group'
+                      and model_profile.get('groupRules'))
+    if paired_mode and pipeline != 'frames':
+        raise ValueError('paired 模型只支持检测（pipeline=frames），不能用于采集/只录像')
     if pipeline == 'frames':
-        evidence = FrameEvidenceWriter(directory, list(cameras), frame_settings(config),
-                                       task_run_id=task_run_id, robot_id=robot_id,
-                                       capability=capability, persist=persist)
+        if group_mode:
+            evidence = GroupEvidenceWriter(directory, list(cameras), group_settings(config),
+                                           group_rules=model_profile.get('groupRules'),
+                                           trigger_classes=model_profile.get('triggerClasses'),
+                                           trusted_cameras=model_profile.get('trustedTriggerCameras'),
+                                           task_run_id=task_run_id, robot_id=robot_id,
+                                           capability=capability, persist=persist)
+        else:
+            evidence = FrameEvidenceWriter(directory, list(cameras), frame_settings(config),
+                                           task_run_id=task_run_id, robot_id=robot_id,
+                                           capability=capability, persist=persist)
     #: 只录像的任务在 live_frames 时也要出帧图，但不需要存结果图/入库。
     live_writer = None
     if evidence is None and need_slots:
@@ -344,6 +385,7 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                                           task_run_id=task_run_id, robot_id=robot_id,
                                           capability=capability, persist=None)
     counts = dict.fromkeys(cameras, 0)
+    last_counts = {}
     next_detection = dict.fromkeys(cameras, 0.0)
     stale_frames = dict.fromkeys(cameras, 0)
     inference_failures = dict.fromkeys(cameras, 0)
@@ -359,6 +401,19 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     stall_timeout = settings['stream_stall_timeout_seconds']
     # 恢复判定所需的连续健康时长：抖动的流不要反复启停。
     recovery_dwell = max(2.0, min(stall_timeout, 10.0))
+    try:
+        write_task_manifest(directory, {
+            'taskRunId': task_run_id, 'taskName': task_name, 'mode': mode, 'pipeline': pipeline,
+            'capability': capability,
+            'saveStrategy': 'group' if group_mode else 'single',
+            'inferenceMode': 'paired' if paired_mode else 'single',
+            'pairedInputs': [list(pair) for pair in (model_profile or {}).get('pairedInputs') or []],
+            'cameraIds': list(cameras),
+            'startedAt': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+            'state': 'starting',
+        })
+    except OSError as error:
+        logger.warning('task.json 写入失败：%s', error)
 
     def disable_camera(key, reason):
         """把这一路停掉，其余各路继续跑；码流恢复后会自动回到检测（见循环里的恢复分支）。
@@ -387,12 +442,136 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                 sub=sub.stats() if sub is not None else {},
                 processed=counts[key],
                 images=images.get(key, 0),
+                labels=last_counts.get(key, {}),
                 overwritten_frames=slot.dropped if slot is not None else 0,
                 stale_frames=stale_frames[key],
                 state=('down' if key in disabled else 'live' if key in ready_cameras else 'waiting'),
                 error=disabled.get(key, ''),
             )
         return stats
+
+    pairs: list[tuple[str, str]] = []
+    if paired_mode:
+        for pair in (model_profile or {}).get('pairedInputs') or []:
+            left, right = str(pair[0]), str(pair[1])
+            if left in cameras and right in cameras and left != right:
+                pairs.append((left, right))
+        if not pairs:
+            raise RuntimeError('paired profile 缺少有效的 paired_inputs')
+
+    max_pair_skew_ms = 1500.0
+
+    def run_paired_tick(now, max_batch):
+        """同层配对推理：两路左右拼 2560×720 送一次模型，半幅拆回各路。
+
+        返回本轮是否消耗了帧（没有可取帧时调用方会短暂 sleep）。
+        """
+        consumed_any = False
+        due_pairs = [(left, right) for (left, right) in pairs
+                     if now >= next_detection[left] and left not in disabled and right not in disabled
+                     and left in ready_cameras and right in ready_cameras]
+        if not due_pairs:
+            return False
+        taken = []
+        for left, right in due_pairs:
+            if len(taken) >= max_batch:
+                break
+            if (stop_event is not None and stop_event.is_set()) or (
+                    duration_seconds > 0 and time.monotonic() - started >= duration_seconds):
+                break
+            slot_l, slot_r = slots.get(left), slots.get(right)
+            if slot_l is None or slot_r is None:
+                continue
+            item_l = slot_l.take(timeout=0)
+            if item_l is None:
+                continue
+            item_r = slot_r.take(timeout=0)
+            if item_r is None:
+                continue
+            consumed_any = True
+            (frame_l, timing_l), pts_l, _ = item_l
+            (frame_r, timing_r), pts_r, _ = item_r
+            now_mono = time.monotonic()
+            if (now_mono - timeline.monotonic_at(pts_l) > settings['max_frame_age_seconds'] or
+                    timing_l['detection_session'] != sub_readers[left].sessions):
+                stale_frames[left] += 1
+                continue
+            if (now_mono - timeline.monotonic_at(pts_r) > settings['max_frame_age_seconds'] or
+                    timing_r['detection_session'] != sub_readers[right].sessions):
+                stale_frames[right] += 1
+                continue
+            if abs(pts_l - pts_r) > max_pair_skew_ms:
+                stale_frames[left] += 1
+                stale_frames[right] += 1
+                continue
+            next_detection[left] = time.monotonic() + 1 / capture_fps
+            next_detection[right] = next_detection[left]
+            image_l = frame_l.to_ndarray(format='bgr24')
+            image_r = frame_r.to_ndarray(format='bgr24')
+            if image_l.shape[0] != image_r.shape[0]:
+                import cv2
+                width = max(1, int(round(image_r.shape[1] * image_l.shape[0] / image_r.shape[0])))
+                image_r = cv2.resize(image_r, (width, image_l.shape[0]))
+            taken.append((left, right, image_l, image_r, timing_l, timing_r, pts_l, pts_r))
+        if not taken:
+            return consumed_any
+        requests = []
+        for left, right, image_l, image_r, *_ in taken:
+            import numpy as np
+            combined = np.hstack([image_l, image_r])
+            requests.append(InferenceRequest(capability=capability,
+                                             asset_id=f'{left}+{right}-{counts[left] + 1}',
+                                             task_run_id=task_run_id,
+                                             context={'image': combined}))
+        responses = _predict(runtime, requests, stop_event)
+        evidence_items = []
+        for index, (left, right, image_l, image_r, timing_l, timing_r, pts_l, pts_r) in enumerate(taken):
+            response = responses[index] if index < len(responses) else None
+            if response is None:
+                continue
+            if response.status != 'ok':
+                inference_failures[left] += 1
+                inference_failures[right] += 1
+                if inference_failures[left] >= 3:
+                    disable_camera(left, f'推理失败：{response.status}')
+                if inference_failures[right] >= 3:
+                    disable_camera(right, f'推理失败：{response.status}')
+                continue
+            inference_failures[left] = 0
+            inference_failures[right] = 0
+            raw = dict(response.result or {})
+            left_dets, right_dets = split_paired_detections(
+                raw.get('detections'), image_l.shape[1], image_r.shape[1], image_r.shape[0])
+            base_meta = {key: raw[key] for key in ('model_id', 'model_version', 'model_sha256', 'latency_ms')
+                         if key in raw}
+            for camera_id, image, timing, pts, dets in (
+                    (left, image_l, timing_l, pts_l, left_dets),
+                    (right, image_r, timing_r, pts_r, right_dets)):
+                counts[camera_id] += 1
+                counts_by_label = {}
+                for det in dets:
+                    label = str(det.get('label') or '')
+                    counts_by_label[label] = counts_by_label.get(label, 0) + 1
+                result = {**base_meta, 'detections': dets, 'count_by_label': counts_by_label,
+                          'pairedWith': right if camera_id == left else left}
+                last_counts[camera_id] = counts_by_label
+                record = dict(camera_id=camera_id, frame_id=counts[camera_id], pts=pts, **timing,
+                              w=image.shape[1], h=image.shape[0], **result)
+                output.add(record)
+                channels[camera_id].publish(dict(t='det', **record))
+                if evidence is not None:
+                    evidence.write_live(camera_id, image, result)
+                    evidence_items.append((camera_id, image, result, counts[camera_id]))
+                status['processed'] += 1
+                status['positive'] += bool(dets)
+        if evidence is not None and evidence_items:
+            try:
+                created = evidence.process(evidence_items)
+                if created:
+                    status['lastEvents'] = created
+            except Exception as error:  # noqa: BLE001 - 存图失败不能中断检测
+                logger.warning('成组保存失败：%s', error)
+        return consumed_any
 
     try:
         if pipeline in {'inference', 'frames'} and own_runtime:
@@ -509,80 +688,83 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                 if status['state'] in {'starting', 'running'}:
                     status['state'] = 'running' if all(key in ready_cameras for key in active) else 'starting'
 
-            consumed = False
-            # ---------- 攒一批到期相机的最新帧，一次模型调用 ---------- #
-            due = [key for key in active if now >= next_detection[key]]
-            # 谁等得最久谁先上车。若按固定相机顺序切片，推理慢于节拍时列表头部
-            # 的路永远先到期、永远占据批次，尾部的路会一直轮不到（表现为 8 路
-            # 只有前 batch_size 路出检测结果，其余路已检测恒为 0）。
-            due.sort(key=lambda key: next_detection[key])
-            batch = []
-            for key in due:
-                if len(batch) >= batch_size:
-                    break
-                if (stop_event is not None and stop_event.is_set()) or (
-                        duration_seconds > 0 and time.monotonic() - started >= duration_seconds):
-                    break
-                slot = slots.get(key)
-                if slot is None:      # 只录像且没开帧图：没有解码帧可取
-                    continue
-                item = slot.take(timeout=0)
-                if item is None:
-                    continue          # 取不到帧不占批次名额，后面的路仍有机会上车
-                consumed = True
-                (frame, timing), pts, source_pts = item
-                if (time.monotonic() - timeline.monotonic_at(pts) > settings['max_frame_age_seconds'] or
-                        timing['detection_session'] != sub_readers[key].sessions):
-                    stale_frames[key] += 1
-                    continue
-                # Rate limit before expensive conversion/inference. Never catch up old work.
-                next_detection[key] = time.monotonic() + 1 / capture_fps
-                if key in recorders:
-                    timing['track_index'] = recorders[key].track_indices.get(key)
-                image = frame.to_ndarray(format='bgr24')
-                counts[key] += 1
-                batch.append((key, image, timing, pts))
-
-            if batch:
-                detecting = pipeline in {'inference', 'frames'}
-                requests = [InferenceRequest(capability=capability,
-                                             asset_id=f'{key}-{counts[key]}', task_run_id=task_run_id,
-                                             context={'image': image})
-                            for key, image, _, _ in batch] if detecting else []
-                responses = _predict(runtime, requests, stop_event) if requests else []
-                for index, (key, image, timing, pts) in enumerate(batch):
-                    if not detecting:
-                        # 只录像的任务：解码只为「浏览器不支持 WebCodecs」时的帧图兜底，
-                        # 不写检测记录，保持 passthrough 的既有语义。
-                        if live_writer is not None:
-                            live_writer.write_live(key, image, {})
+            if paired_mode:
+                consumed = run_paired_tick(now, batch_size)
+            else:
+                consumed = False
+                # ---------- 攒一批到期相机的最新帧，一次模型调用 ---------- #
+                due = [key for key in active if now >= next_detection[key]]
+                # 谁等得最久谁先上车。若按固定相机顺序切片，推理慢于节拍时列表头部
+                # 的路永远先到期、永远占据批次，尾部的路会一直轮不到（表现为 8 路
+                # 只有前 batch_size 路出检测结果，其余路已检测恒为 0）。
+                due.sort(key=lambda key: next_detection[key])
+                batch = []
+                for key in due:
+                    if len(batch) >= batch_size:
+                        break
+                    if (stop_event is not None and stop_event.is_set()) or (
+                            duration_seconds > 0 and time.monotonic() - started >= duration_seconds):
+                        break
+                    slot = slots.get(key)
+                    if slot is None:      # 只录像且没开帧图：没有解码帧可取
                         continue
-                    result = {}
-                    if requests:
-                        response = responses[index] if index < len(responses) else None
-                        if response is None:      # 停止打断时留下的空位
+                    item = slot.take(timeout=0)
+                    if item is None:
+                        continue          # 取不到帧不占批次名额，后面的路仍有机会上车
+                    consumed = True
+                    (frame, timing), pts, source_pts = item
+                    if (time.monotonic() - timeline.monotonic_at(pts) > settings['max_frame_age_seconds'] or
+                            timing['detection_session'] != sub_readers[key].sessions):
+                        stale_frames[key] += 1
+                        continue
+                    # Rate limit before expensive conversion/inference. Never catch up old work.
+                    next_detection[key] = time.monotonic() + 1 / capture_fps
+                    if key in recorders:
+                        timing['track_index'] = recorders[key].track_indices.get(key)
+                    image = frame.to_ndarray(format='bgr24')
+                    counts[key] += 1
+                    batch.append((key, image, timing, pts))
+
+                if batch:
+                    detecting = pipeline in {'inference', 'frames'}
+                    requests = [InferenceRequest(capability=capability,
+                                                 asset_id=f'{key}-{counts[key]}', task_run_id=task_run_id,
+                                                 context={'image': image})
+                                for key, image, _, _ in batch] if detecting else []
+                    responses = _predict(runtime, requests, stop_event) if requests else []
+                    for index, (key, image, timing, pts) in enumerate(batch):
+                        if not detecting:
+                            # 只录像的任务：解码只为「浏览器不支持 WebCodecs」时的帧图兜底，
+                            # 不写检测记录，保持 passthrough 的既有语义。
+                            if live_writer is not None:
+                                live_writer.write_live(key, image, {})
                             continue
-                        if response.status != 'ok':
-                            # 单次推理失败不摘相机（瞬抖很常见），连续失败才摘。
-                            inference_failures[key] += 1
-                            if inference_failures[key] >= 3:
-                                disable_camera(key, f'推理失败：{response.status}')
-                            continue
-                        inference_failures[key] = 0
-                        result = dict(response.result)
-                        result.update(model_id=response.model_id, model_version=response.model_version,
-                                      model_sha256=response.model_sha256, latency_ms=response.latency_ms)
-                    record = dict(camera_id=key, frame_id=counts[key], pts=pts, **timing,
-                                  w=image.shape[1], h=image.shape[0], **result)
-                    if key in main_readers:
-                        record['recording_size'] = list(main_readers[key].size)
-                    output.add(record)
-                    channels[key].publish(dict(t='det', **record))
-                    if evidence is not None:
-                        evidence.write_live(key, image, result)
-                        evidence.consider(key, image, result, counts[key])
-                    status['processed'] += 1
-                    status['positive'] += bool(result.get('detections'))
+                        result = {}
+                        if requests:
+                            response = responses[index] if index < len(responses) else None
+                            if response is None:      # 停止打断时留下的空位
+                                continue
+                            if response.status != 'ok':
+                                # 单次推理失败不摘相机（瞬抖很常见），连续失败才摘。
+                                inference_failures[key] += 1
+                                if inference_failures[key] >= 3:
+                                    disable_camera(key, f'推理失败：{response.status}')
+                                continue
+                            inference_failures[key] = 0
+                            result = dict(response.result)
+                            result.update(model_id=response.model_id, model_version=response.model_version,
+                                          model_sha256=response.model_sha256, latency_ms=response.latency_ms)
+                        record = dict(camera_id=key, frame_id=counts[key], pts=pts, **timing,
+                                      w=image.shape[1], h=image.shape[0], **result)
+                        if key in main_readers:
+                            record['recording_size'] = list(main_readers[key].size)
+                        output.add(record)
+                        channels[key].publish(dict(t='det', **record))
+                        if evidence is not None:
+                            evidence.write_live(key, image, result)
+                            evidence.consider(key, image, result, counts[key])
+                        status['processed'] += 1
+                        status['positive'] += bool(result.get('detections'))
 
             if time.monotonic() - last_status >= .5:
                 # camera_errors 只放真实故障（拒绝连接/鉴权失败/路径不存在/断流），
@@ -660,6 +842,14 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
             status.update(evidence.stats)
         if live_writer is not None:
             live_writer.close()
+        try:
+            update_task_manifest(directory, state=status.get('state'),
+                                 finishedAt=status.get('finished_at'),
+                                 processed=status.get('processed', 0),
+                                 positive=status.get('positive', 0),
+                                 eventsSaved=status.get('eventsSaved', 0))
+        except OSError as error:
+            logger.warning('task.json 收尾更新失败：%s', error)
         status['processed_by_camera'] = counts
         # 收尾时拉流线程必然报"流已结束/正在重连"，那是我们自己停的，不该留在终态里。
         status['camera_errors'] = {}

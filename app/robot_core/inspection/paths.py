@@ -58,3 +58,25 @@ def camera_results_dir(directory, camera_id):
 def live_frame_path(directory, camera_id):
     """帧墙用的最新一帧。同一个文件反复覆盖，不随任务时长增长。"""
     return camera_directory(directory, camera_id) / '.live' / 'latest.jpg'
+
+
+def task_manifest_path(directory):
+    """任务级清单：模型/保存策略/相机/起止时间，报告与任务列表先读它。"""
+    return Path(directory) / 'task.json'
+
+
+def events_directory(directory):
+    """成组保存模型的事件目录：一次事件一个子目录。"""
+    return Path(directory) / 'events'
+
+
+def event_directory(directory, event_id):
+    return events_directory(directory) / str(event_id)
+
+
+def event_index_path(directory):
+    return events_directory(directory) / 'index.json'
+
+
+def report_directory(directory):
+    return Path(directory) / 'report'

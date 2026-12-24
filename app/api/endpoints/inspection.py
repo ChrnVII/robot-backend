@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 
 from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import FileResponse
 
 from app.api.deps import get_inspection_service
 from app.api.validation import ensure_camera_id, ensure_id
+from app.common.exceptions import AppError, ValidationFailed
 from app.common.responses import ok, trace_of
 from app.common.local_folder import reveal_in_file_manager
 from app.schemas.inspection import StartInspectionRequest
 from app.services.inspection import InspectionService
+from app.services import inspection_report as report_service
 
 router = APIRouter()
 
@@ -47,6 +50,73 @@ async def active_inspection(
     巡检域只有一个任务槽位（worker 里 `_thread` 非空即拒绝）。
     """
     return ok(await inspection.active(), trace_of(request))
+
+
+def _cams_root():
+    from pathlib import Path as _Path
+    return _Path(__file__).resolve().parents[3] / "data" / "cams"
+
+
+def _task_folder(folder: str):
+    try:
+        return report_service.resolve_task_folder(_cams_root(), folder)
+    except ValueError as error:
+        raise ValidationFailed(str(error)) from error
+    except FileNotFoundError as error:
+        raise AppError("任务文件夹不存在", code="NOT_FOUND", status_code=404) from error
+
+
+@router.get("/inspections/tasks", tags=["inspection"])
+def list_inspection_tasks(request: Request) -> dict:
+    """已完成任务文件夹列表（供「生成巡检报告」选任务）。"""
+    return ok({"items": report_service.list_tasks(_cams_root())}, trace_of(request))
+
+
+@router.get("/inspections/tasks/{folder}/events", tags=["inspection"])
+def list_inspection_events(request: Request, folder: str) -> dict:
+    """任务下成组事件列表（含笼号，供报告弹窗校对）。"""
+    directory = _task_folder(folder)
+    return ok({"items": report_service.list_events(directory)}, trace_of(request))
+
+
+@router.post("/inspections/tasks/{folder}/report", tags=["inspection"])
+async def generate_inspection_report(request: Request, folder: str) -> dict:
+    """读取任务目录生成 report.html + report.json（含 cam05 笼号 OCR）。"""
+    directory = _task_folder(folder)
+    payload = await asyncio.to_thread(report_service.build_report, directory)
+    return ok({
+        "folder": folder,
+        "generatedAt": payload["generatedAt"],
+        "summary": payload["summary"],
+        "events": payload["events"],
+        "cameraStats": payload["cameraStats"],
+        "missing": payload["missing"],
+        "reportUrl": f"/api/v1/inspections/tasks/{folder}/report",
+    }, trace_of(request))
+
+
+@router.get("/inspections/tasks/{folder}/report", tags=["inspection"])
+def get_inspection_report(folder: str):
+    """直出 report.html，浏览器可直接打开/打印。"""
+    directory = _task_folder(folder)
+    path = directory / "report" / "report.html"
+    if not path.is_file():
+        raise AppError("报告尚未生成", code="REPORT_NOT_FOUND", status_code=404)
+    return FileResponse(path, media_type="text/html; charset=utf-8", filename="report.html")
+
+
+@router.put("/inspections/tasks/{folder}/events/{event_id}/cage", tags=["inspection"])
+async def update_inspection_event_cage(request: Request, folder: str, event_id: str, body: dict) -> dict:
+    """人工校正笼号：写回 event.json / index.json 并重新生成报告。"""
+    directory = _task_folder(folder)
+    if not event_id or "/" in event_id or "\\" in event_id or ".." in event_id:
+        raise ValidationFailed("非法的事件编号")
+    try:
+        event = report_service.update_event_cage(directory, event_id, str(body.get("cageNumber") or "").strip())
+    except FileNotFoundError as error:
+        raise AppError("事件不存在", code="NOT_FOUND", status_code=404) from error
+    await asyncio.to_thread(report_service.build_report, directory, ocr=False)
+    return ok({"event": event}, trace_of(request))
 
 
 @router.get("/inspections/{task_run_id}", tags=["inspection"])

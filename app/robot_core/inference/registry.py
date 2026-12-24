@@ -5,13 +5,14 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from app.common.models import (
-    RESERVED_MODEL_KEYS, configured_models, default_capability as _default_capability,
-    model_catalog as _model_catalog,
+    RESERVED_MODEL_KEYS, capability_profile, configured_models,
+    default_capability as _default_capability, model_catalog as _model_catalog,
 )
 from app.robot_core.common.config import PlatformConfig
 
 from .heat_stress import YoloDetectionAdapter
 from .package import ModelPackage
+from .rtmdet import RtmdetOnnxAdapter
 from .runtime import ModelAdapter, TestModelAdapter
 
 logger = logging.getLogger(__name__)
@@ -60,10 +61,28 @@ def _heat_stress_builder(model_id: str, package: ModelPackage, settings: Mapping
     return _yolo_builder("heat_stress", package, settings, media_root)
 
 
+def _rtmdet_builder(model_id: str, package: ModelPackage, settings: Mapping[str, Any],
+                    media_root: Path | None) -> ModelAdapter:
+    return RtmdetOnnxAdapter(
+        package,
+        model_id=model_id,
+        capability=settings.get("capability") or None,
+        display_name=settings.get("display_name") or None,
+        media_root=media_root,
+        conf=float(settings.get("conf", 0.25)),
+        iou=float(settings.get("iou", 0.7)),
+        cpu_threads=settings.get("cpu_threads", 4),
+        expected_sha256=settings.get("sha256") or None,
+        labels=settings.get("labels") or None,
+        imgsz=settings.get("imgsz") or [1280, 640],
+    )
+
+
 def default_registry() -> ModelAdapterRegistry:
     registry = ModelAdapterRegistry()
     registry.register("yolo", _yolo_builder)
     registry.register("heat_stress", _heat_stress_builder)
+    registry.register("rtmdet", _rtmdet_builder)
     return registry
 
 
@@ -75,6 +94,11 @@ def configured_model_settings(config: PlatformConfig) -> dict[str, Mapping[str, 
 def default_capability(config: PlatformConfig) -> str | None:
     """前端/任务不指定能力时用哪个；未配置时返回 None，由调用方回落到老默认。"""
     return _default_capability(config.values)
+
+
+def model_profile(config: PlatformConfig, capability: str | None) -> dict[str, Any] | None:
+    """按能力名取行为档案（inference / saveStrategy / pairedInputs / groupRules）。"""
+    return capability_profile(config.values, capability)
 
 
 def model_catalog(config: PlatformConfig) -> list[dict[str, Any]]:

@@ -1662,6 +1662,230 @@
         }
       }
     },
+    "/api/v1/inspections/tasks": {
+      "get": {
+        "tags": [
+          "inspection",
+          "inspection"
+        ],
+        "summary": "List Inspection Tasks",
+        "description": "已完成任务文件夹列表（供「生成巡检报告」选任务）。",
+        "operationId": "list_inspection_tasks_api_v1_inspections_tasks_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response List Inspection Tasks Api V1 Inspections Tasks Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/inspections/tasks/{folder}/events": {
+      "get": {
+        "tags": [
+          "inspection",
+          "inspection"
+        ],
+        "summary": "List Inspection Events",
+        "description": "任务下成组事件列表（含笼号，供报告弹窗校对）。",
+        "operationId": "list_inspection_events_api_v1_inspections_tasks__folder__events_get",
+        "parameters": [
+          {
+            "name": "folder",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Folder"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response List Inspection Events Api V1 Inspections Tasks  Folder  Events Get"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/inspections/tasks/{folder}/report": {
+      "post": {
+        "tags": [
+          "inspection",
+          "inspection"
+        ],
+        "summary": "Generate Inspection Report",
+        "description": "读取任务目录生成 report.html + report.json（含 cam05 笼号 OCR）。",
+        "operationId": "generate_inspection_report_api_v1_inspections_tasks__folder__report_post",
+        "parameters": [
+          {
+            "name": "folder",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Folder"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Generate Inspection Report Api V1 Inspections Tasks  Folder  Report Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "inspection",
+          "inspection"
+        ],
+        "summary": "Get Inspection Report",
+        "description": "直出 report.html，浏览器可直接打开/打印。",
+        "operationId": "get_inspection_report_api_v1_inspections_tasks__folder__report_get",
+        "parameters": [
+          {
+            "name": "folder",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Folder"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/inspections/tasks/{folder}/events/{event_id}/cage": {
+      "put": {
+        "tags": [
+          "inspection",
+          "inspection"
+        ],
+        "summary": "Update Inspection Event Cage",
+        "description": "人工校正笼号：写回 event.json / index.json 并重新生成报告。",
+        "operationId": "update_inspection_event_cage_api_v1_inspections_tasks__folder__events__event_id__cage_put",
+        "parameters": [
+          {
+            "name": "folder",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Folder"
+            }
+          },
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Event Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "title": "Response Update Inspection Event Cage Api V1 Inspections Tasks  Folder  Events  Event Id  Cage Put"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/inspections/{task_run_id}": {
       "get": {
         "tags": [

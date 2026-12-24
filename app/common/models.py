@@ -49,6 +49,43 @@ def model_format(settings: Mapping[str, Any]) -> str:
     return "onnx" if artifact.lower().endswith(".onnx") else "pt"
 
 
+def model_profile(settings: Mapping[str, Any]) -> dict[str, Any] | None:
+    """死鸡等特殊模型的“行为档案”：推理方式和保存方式；没有 profile 的模型走旧逻辑。"""
+    raw = settings.get("profile")
+    if not isinstance(raw, Mapping):
+        return None
+    inference = str(raw.get("inference") or "single").strip().lower()
+    strategy = str(raw.get("save_strategy") or "change").strip().lower()
+    paired_inputs: list[list[str]] = []
+    for pair in raw.get("paired_inputs") or []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            paired_inputs.append([str(pair[0]), str(pair[1])])
+    group_rules: dict[str, list[str]] = {}
+    for key, cameras in dict(raw.get("group_rules") or {}).items():
+        if isinstance(cameras, (list, tuple)):
+            group_rules[str(key)] = [str(item) for item in cameras]
+    return {
+        "inference": inference if inference in {"single", "paired"} else "single",
+        "saveStrategy": strategy if strategy in {"change", "group"} else "change",
+        "pairedInputs": paired_inputs,
+        "triggerClasses": [str(item) for item in (raw.get("trigger_classes") or [])],
+        "trustedTriggerCameras": [str(item) for item in (raw.get("trusted_trigger_cameras") or [])],
+        "groupRules": group_rules,
+    }
+
+
+def capability_profile(values: Mapping[str, Any], capability: str | None) -> dict[str, Any] | None:
+    """按能力名找对应模型的 profile；找不到返回 None（旧逻辑）。"""
+    if not capability:
+        return None
+    for key, settings in models_section(values).items():
+        if str(key) in RESERVED_MODEL_KEYS or not isinstance(settings, Mapping):
+            continue
+        if str(settings.get("capability") or "") == capability:
+            return model_profile(settings)
+    return None
+
+
 def model_catalog(values: Mapping[str, Any]) -> list[dict[str, Any]]:
     """配置里声明了哪些模型（含未启用的），供运行环境页与排障使用。"""
     items: list[dict[str, Any]] = []
@@ -63,9 +100,10 @@ def model_catalog(values: Mapping[str, Any]) -> list[dict[str, Any]]:
             "enabled": bool(settings.get("enabled", False)),
             "format": model_format(settings),
             "device": str(settings.get("device") or "cpu"),
-            "imgsz": int(settings.get("imgsz", 640)),
+            "imgsz": settings.get("imgsz", 640),
             "conf": float(settings.get("conf", 0.25)),
             "path": artifact_path(settings),
             "sha256": str(settings.get("sha256") or ""),
+            "profile": model_profile(settings),
         })
     return items
