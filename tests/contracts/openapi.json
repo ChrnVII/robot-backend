@@ -1886,6 +1886,164 @@
         }
       }
     },
+    "/api/v1/inspections/tasks/{folder}/events/{event_id}/images/{filename}": {
+      "get": {
+        "tags": [
+          "inspection",
+          "inspection"
+        ],
+        "summary": "Get Inspection Event Image",
+        "description": "事件结果图（双模型对比 HTML 内嵌引用；只允许事件目录内的 jpg）。",
+        "operationId": "get_inspection_event_image_api_v1_inspections_tasks__folder__events__event_id__images__filename__get",
+        "parameters": [
+          {
+            "name": "folder",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Folder"
+            }
+          },
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Event Id"
+            }
+          },
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/inspections/compare": {
+      "post": {
+        "tags": [
+          "inspection",
+          "inspection"
+        ],
+        "summary": "Generate Inspection Compare",
+        "description": "双模型对比（方式 A）：选两个已完成任务，生成 compare.html + compare.json。",
+        "operationId": "generate_inspection_compare_api_v1_inspections_compare_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Generate Inspection Compare Api V1 Inspections Compare Post"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/inspections/compare/{folder_a}/{folder_b}": {
+      "get": {
+        "tags": [
+          "inspection",
+          "inspection"
+        ],
+        "summary": "Get Inspection Compare",
+        "description": "直出对比 HTML，供 iframe 预览/打印。",
+        "operationId": "get_inspection_compare_api_v1_inspections_compare__folder_a___folder_b__get",
+        "parameters": [
+          {
+            "name": "folder_a",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Folder A"
+            }
+          },
+          {
+            "name": "folder_b",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Folder B"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/inspections/{task_run_id}": {
       "get": {
         "tags": [

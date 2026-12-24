@@ -14,7 +14,8 @@ from app.robot_core.common.config import PlatformConfig, load_config
 from app.robot_core.common import new_id
 from app.robot_core.contracts import InferenceRequest
 from app.robot_core.inference import (InferenceRuntime, build_configured_adapters,
-                                       capability_profile, default_capability)
+                                       capability_profile, configured_model_settings,
+                                       default_capability)
 from app.robot_core.inspection.frames import FrameEvidenceWriter, frame_settings
 from app.robot_core.inspection.group_evidence import GroupEvidenceWriter, group_settings
 from app.robot_core.inspection.manifest import update_task_manifest, write_task_manifest
@@ -401,10 +402,26 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     stall_timeout = settings['stream_stall_timeout_seconds']
     # 恢复判定所需的连续健康时长：抖动的流不要反复启停。
     recovery_dwell = max(2.0, min(stall_timeout, 10.0))
+    model_info: dict[str, Any] = {}
+    if capability:
+        for model_id, model_settings in configured_model_settings(config).items():
+            if str(model_settings.get('capability') or '') == capability:
+                model_info = {
+                    'modelId': str(model_id),
+                    'displayName': str(model_settings.get('display_name') or model_id),
+                    'adapter': str(model_settings.get('adapter') or ''),
+                    'format': str(model_settings.get('format') or ''),
+                    'conf': model_settings.get('conf'),
+                    'iou': model_settings.get('iou'),
+                    'imgsz': model_settings.get('imgsz'),
+                    'sha256': str(model_settings.get('sha256') or ''),
+                }
+                break
     try:
         write_task_manifest(directory, {
             'taskRunId': task_run_id, 'taskName': task_name, 'mode': mode, 'pipeline': pipeline,
             'capability': capability,
+            'model': model_info,
             'saveStrategy': 'group' if group_mode else 'single',
             'inferenceMode': 'paired' if paired_mode else 'single',
             'pairedInputs': [list(pair) for pair in (model_profile or {}).get('pairedInputs') or []],
