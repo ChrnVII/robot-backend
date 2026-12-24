@@ -3,12 +3,14 @@
 与 ``YoloDetectionAdapter`` 输出约定一致（``object-detection.v1``）：
 ``{detections: [{class_id, label, confidence, bbox_xyxy}], count_by_label: {...}}``。
 
-ONNX 由训练机用 mmdeploy 从 ``rtmdet_tiny/best.pth`` 导出（end2end，自带 NMS）：
-输出约定为 ``dets`` [1, N, 5]（x1,y1,x2,y2,score，模型输入坐标系）与 ``labels`` [1, N]；
-坐标在适配器里按预处理参数还原回原始图像坐标（去掉 letterbox 缩放与偏移）。
+ONNX 由训练机从 ``rtmdet_tiny/best.pth`` 导出（opset 17，**raw 输出**）：
+输入 ``image_bgr_0_255`` [1,3,640,1280]，BGR、0–255 float32，归一化（mean/std）已内置图内；
+输出 ``boxes_xyxy`` [1,16800,4]（输入 1280×640 坐标）与 ``class_scores`` [1,16800,2]
+（sigmoid，顺序 dead_top/dead_bottom），**不含**置信度过滤与 NMS——由适配器做：
+按 ``conf`` 过滤 → 按类别 NMS（``iou``）→ 最多 ``max_det`` 个。
 
-预处理：将 2560×720 左右拼接图等比缩放到 (1280, 640) 框内（保持比例、左上对齐），
-再在右侧/下侧补 (114,114,114) 填满 1280×640，与训练时的 Resize+Pad 思路一致。
+预处理：2560×720 左右拼接图等比缩放到 (1280, 640) 框内（保持比例、左上对齐），
+右下补 BGR (114,114,114)，与训练 test_pipeline 的 Resize(keep_ratio)+Pad 一致。
 """
 
 from __future__ import annotations
@@ -37,8 +39,9 @@ class RtmdetOnnxAdapter:
         capability: str | None = None,
         display_name: str | None = None,
         media_root: str | Path | None = None,
-        conf: float = 0.25,
-        iou: float = 0.7,
+        conf: float = 0.30,
+        iou: float = 0.65,
+        max_det: int = 300,
         cpu_threads: int = 4,
         expected_sha256: str | None = None,
         labels: Mapping[int | str, str] | None = None,
@@ -63,6 +66,7 @@ class RtmdetOnnxAdapter:
         self.model_path = self.package.artifact
         self.media_root = Path(media_root).expanduser().resolve() if media_root else None
         self.conf, self.iou = float(conf), float(iou)
+        self.max_det = int(max_det)
         width, height = (int(v) for v in (imgsz if isinstance(imgsz, (list, tuple)) else (imgsz, imgsz)))
         self.imgsz = (width, height)
         if isinstance(cpu_threads, bool) or not isinstance(cpu_threads, int) or not 1 <= cpu_threads <= 64:
@@ -172,8 +176,8 @@ class RtmdetOnnxAdapter:
         resized = cv2.resize(image, (resized_w, resized_h), interpolation=interpolation)
         canvas = np.full((target_h, target_w, 3), 114, dtype=np.uint8)
         canvas[:resized_h, :resized_w] = resized
-        rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32)
-        blob = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None, ...])
+        # 导出图输入就是 BGR 0–255（归一化在模型内），这里不做通道交换、不除以 255。
+        blob = np.ascontiguousarray(canvas.astype(np.float32).transpose(2, 0, 1)[None, ...])
         return blob, {"scale": scale}
 
     @staticmethod
@@ -182,11 +186,66 @@ class RtmdetOnnxAdapter:
         x1, y1, x2, y2 = (float(value) / scale for value in box[:4])
         return x1, y1, x2, y2
 
+    @staticmethod
+    def _nms(boxes: Any, scores: Any, iou_threshold: float) -> list[int]:
+        """单类贪心 NMS（按分数降序），返回保留下标。"""
+        import numpy as np
+
+        if len(boxes) == 0:
+            return []
+        x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+        areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+        order = scores.argsort()[::-1]
+        keep: list[int] = []
+        while order.size:
+            index = int(order[0])
+            keep.append(index)
+            if order.size == 1:
+                break
+            rest = order[1:]
+            xx1 = np.maximum(x1[index], x1[rest])
+            yy1 = np.maximum(y1[index], y1[rest])
+            xx2 = np.minimum(x2[index], x2[rest])
+            yy2 = np.minimum(y2[index], y2[rest])
+            inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+            union = areas[index] + areas[rest] - inter
+            iou = inter / np.maximum(union, 1e-9)
+            order = rest[iou <= iou_threshold]
+        return keep
+
     def _decode(self, outputs: Sequence[Any]) -> tuple[list[tuple[Sequence[float], float, int]], list[int]]:
-        """解析 end2end 输出（dets + labels）；兼容单输出 [N,6]。"""
+        """解析 raw 输出：boxes [1,N,4] + class_scores [1,N,C]；过滤 + 按类 NMS。
+
+        兼容旧 end2end 格式（[1,N,5] + labels）仅作兜底。
+        """
         import numpy as np
 
         arrays = [np.asarray(item) for item in outputs]
+        if len(arrays) >= 2 and arrays[0].ndim == 3 and arrays[0].shape[-1] == 4:
+            boxes = arrays[0][0].astype(np.float32)
+            scores_raw = arrays[1][0] if arrays[1].ndim == 3 else arrays[1]
+            scores_raw = np.asarray(scores_raw, dtype=np.float32)
+            if scores_raw.ndim == 1:
+                scores_raw = scores_raw[:, None]
+            class_ids = scores_raw.argmax(axis=1)
+            scores = scores_raw.max(axis=1)
+            mask = scores >= self.conf
+            if not np.any(mask):
+                return [], []
+            boxes, scores, class_ids = boxes[mask], scores[mask], class_ids[mask]
+            rows: list[tuple[Sequence[float], float, int]] = []
+            for class_id in np.unique(class_ids):
+                class_mask = class_ids == class_id
+                class_boxes = boxes[class_mask]
+                class_scores = scores[class_mask]
+                keep = self._nms(class_boxes, class_scores, self.iou)
+                for index in keep:
+                    rows.append((class_boxes[index], float(class_scores[index]), int(class_id)))
+            rows.sort(key=lambda item: float(item[1]), reverse=True)
+            rows = rows[: self.max_det]
+            return rows, [int(row[2]) for row in rows]
+
+        # 兜底：旧 end2end 输出（dets [1,N,5] + labels [1,N] 或单输出 [N,6]）
         if len(arrays) >= 2:
             dets = arrays[0]
             labels = arrays[1]
@@ -194,15 +253,18 @@ class RtmdetOnnxAdapter:
                 dets = dets[0]
             if labels.ndim >= 1:
                 labels = labels.reshape(-1)
-            rows: list[tuple[Sequence[float], float, int]] = []
+            rows = []
             for index in range(len(dets)):
                 row = dets[index]
                 if len(row) < 5:
                     continue
                 score = float(row[4])
                 class_id = int(labels[index]) if index < len(labels) else 0
-                rows.append((row[:4], score, class_id))
-            return rows, [int(value) for value in labels]
+                if score >= self.conf:
+                    rows.append((row[:4], score, class_id))
+            rows.sort(key=lambda item: float(item[1]), reverse=True)
+            rows = rows[: self.max_det]
+            return rows, [int(row[2]) for row in rows]
         dets = arrays[0]
         if dets.ndim == 3:
             dets = dets[0]
@@ -210,8 +272,11 @@ class RtmdetOnnxAdapter:
         for row in dets:
             if len(row) < 6:
                 continue
-            # [x1, y1, x2, y2, score, label]
-            rows.append((row[:4], float(row[4]), int(row[5])))
+            score = float(row[4])
+            if score >= self.conf:
+                rows.append((row[:4], score, int(row[5])))
+        rows.sort(key=lambda item: float(item[1]), reverse=True)
+        rows = rows[: self.max_det]
         return rows, [row[2] for row in rows]
 
     # ---------- 响应 ---------- #

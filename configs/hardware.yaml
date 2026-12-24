@@ -334,12 +334,12 @@ models:
     display_name: 死鸡检测-RTMDet
     adapter: rtmdet
     path: ../models/dead_chicken/weights/rtmdet-tiny-paired-best.onnx
-    sha256: ""
+    sha256: 2ced98c56050b57aff3d05e95077116968d2b95c21a259124460484c5fef165a
     device: ${MODEL_DEVICE:-cpu}
     cpu_threads: 4
     imgsz: [1280, 640]
     conf: 0.3
-    iou: 0.7
+    iou: 0.65
     format: onnx
     labels: {0: dead_top, 1: dead_bottom}
     profile:
