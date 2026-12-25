@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -19,6 +20,8 @@ from app.gateways.base import camelize
 from app.gateways.inspection_worker import InspectionWorkerGateway
 from app.schemas.inspection import StartInspectionRequest, StartVideoStreamRequest
 from app.services.cameras import CameraDirectoryService
+
+logger = logging.getLogger(__name__)
 
 
 class InspectionService:
@@ -72,7 +75,7 @@ class InspectionService:
         if request.cameraIds:
             value["camera_ids"] = list(request.cameraIds)
         try:
-            return camelize(await self._call(value))
+            result = camelize(await self._call(value))
         except InspectionWorkerError as error:
             # inspection-worker 同时只跑一个任务，第二个 start 会被引擎直接拒绝。
             # 原样透出去前端只会拿到 500 + 英文，改成 409 + 可读原因，
@@ -84,6 +87,17 @@ class InspectionService:
                     status_code=409,
                 ) from error
             raise
+        if request.syncAfterFinish:
+            task_run_id = str(result.get("taskRunId") or value.get("task_run_id") or "")
+            if task_run_id:
+                try:
+                    from app.services.sync_after_inspection import get_sync_after_service
+
+                    await get_sync_after_service().schedule(task_run_id, status_fn=self.status)
+                except Exception as error:  # noqa: BLE001 - 同步挂载失败不影响已启动的采集任务
+                    logger.warning("挂载结束后同步失败 %s: %s", task_run_id, error)
+                result["syncAfterFinish"] = True
+        return result
 
     async def active(self) -> dict:
         """当前正在跑的任务（没有则 ``{"state": "idle"}``）。

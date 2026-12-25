@@ -570,6 +570,13 @@ class CloudAgent(AgentObserver):
         await self.uploads.cancel_local(upload_id)
         return self.status()
 
+    async def request_sync(
+        self, source: str = "robot_manual", task_run_id: str | None = None
+    ) -> dict[str, Any]:
+        if self.uploads is None:
+            raise ConfigError("当前没有运行中的上传管理器，无法请求同步")
+        return await self.uploads.request_sync(source=source, task_run_id=task_run_id)
+
     async def restart_process(self) -> dict[str, Any]:
         """软重启：重新 exec 自己。
 

@@ -26,6 +26,7 @@ from typing import Any
 import httpx
 
 from .config import (
+    SYNC_REQUEST_PATH,
     UPLOAD_CHUNK_PATH,
     UPLOAD_COMPLETE_PATH,
     UPLOAD_STATUS_PATH,
@@ -367,6 +368,22 @@ class UploadManager:
         await self._complete(job, digest.hexdigest())
 
     # --- HTTP -----------------------------------------------------------
+
+    async def request_sync(
+        self, source: str = "robot_manual", task_run_id: str | None = None
+    ) -> dict[str, Any]:
+        """请求平台发起共享根目录全量同步（设备 token 鉴权，复用上传管理器的 HTTP 客户端）。
+
+        真正的遍历与拉取由平台执行：上传仍走平台下发的 start_upload 指令。
+        """
+        response = await self._http().post(
+            SYNC_REQUEST_PATH,
+            json={"source": source, "task_run_id": task_run_id},
+        )
+        self._raise_for_status(response, "请求平台同步")
+        data = response.json()
+        return dict(data) if isinstance(data, dict) else {}
+
 
     async def _fetch_status(self, job: UploadJob) -> dict[str, Any]:
         url = UPLOAD_STATUS_PATH.format(upload_id=job.upload_id)

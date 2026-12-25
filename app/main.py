@@ -96,12 +96,26 @@ async def lifespan(app: FastAPI):
     listener = _start_event_listener(settings)
     # 球形摄像头低延迟预览：未配置 RTSP 地址时内部即降级为空操作。
     get_camera_stream_service().start(asyncio.get_running_loop())
+    try:
+        from app.api.deps import get_inspection_service
+        from app.services.sync_after_inspection import get_sync_after_service
+
+        await get_sync_after_service().resume_pending(status_fn=get_inspection_service().status)
+    except Exception as error:  # noqa: BLE001 - 恢复挂起同步失败不阻塞后端启动
+        logger.warning("resume sync-after tasks failed: %s", error)
     logger.info(
         "backend ready: robot=%s mode=%s auth=%s ws_events=%s camera_stream=%s",
         settings.robot_id, settings.mode, settings.auth_enabled, bool(listener),
         get_camera_stream_service().started,
     )
     yield
+    # 先取消「结束后同步」后台协程（ui_config 记录保留给下次启动恢复），再停其它组件。
+    try:
+        from app.services.sync_after_inspection import get_sync_after_service
+
+        await get_sync_after_service().shutdown()
+    except Exception as error:  # noqa: BLE001
+        logger.warning("shutdown sync-after service failed: %s", error)
     # 退出：先让正在跑的采集会话收尾（关文件、写 manifest、落库），再拆其他资源。
     # 采集线程是 daemon，跳过这一步会被 SIGTERM 直接砍断，产物与状态都残。
     try:

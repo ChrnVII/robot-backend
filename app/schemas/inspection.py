@@ -25,6 +25,8 @@ class StartInspectionRequest(BaseModel):
     capability: Capability | None = None
     # 只录像的任务默认不解码；打开后额外产出 1 fps 帧图，供不支持 WebCodecs 的浏览器兜底预览。
     liveFrames: bool = False
+    # 巡检结束后立即同步共享根目录到平台（由本地 FastAPI 后端跟踪终态触发，不传给 worker）。
+    syncAfterFinish: bool = False
 
 
 class StartVideoStreamRequest(BaseModel):

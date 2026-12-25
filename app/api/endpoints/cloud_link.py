@@ -58,6 +58,16 @@ def _config_payload(body: CloudConfigUpdate) -> dict[str, Any]:
     return {_CONFIG_FIELDS[key]: value for key, value in given.items() if key in _CONFIG_FIELDS}
 
 
+@router.post("/cloud-link/sync", tags=["cloud-link"])
+async def cloud_sync_now(
+    request: Request,
+    gateway: CloudAgentGateway = Depends(get_cloud_agent_gateway),
+) -> dict:
+    """本地手动触发一次共享根目录全量同步到平台。"""
+    data = await gateway.call("request_sync", source="robot_manual")
+    return ok(camelize(data), trace_of(request))
+
+
 @router.get("/cloud-link/status", tags=["cloud-link"])
 async def cloud_status(
     request: Request,

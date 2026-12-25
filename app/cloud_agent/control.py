@@ -70,6 +70,7 @@ class AgentControl:
             "resume": self._resume,
             "rotate": self._rotate,
             "cancel_upload": self._cancel_upload,
+            "request_sync": self._request_sync,
             "restart": self._restart,
         }
 
@@ -165,6 +166,16 @@ class AgentControl:
 
     async def _cancel_upload(self, request: dict[str, Any]) -> dict[str, Any]:
         return await self.agent.cancel_upload(_string(request, "upload_id"))
+
+    async def _request_sync(self, request: dict[str, Any]) -> dict[str, Any]:
+        from .errors import UploadFailed
+
+        source = _optional_string(request, "source") or "robot_manual"
+        task_run_id = _optional_string(request, "task_run_id")
+        try:
+            return await self.agent.request_sync(source=source, task_run_id=task_run_id)
+        except UploadFailed as exc:
+            raise ControlError(exc.code.value, exc.message) from exc
 
     async def _restart(self, request: dict[str, Any]) -> dict[str, Any]:
         return await self.agent.restart_process()

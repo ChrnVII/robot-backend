@@ -37,6 +37,7 @@ UPLOAD_CHUNK_PATH = "/internal/inspection-robot/uploads/{upload_id}/chunks/{inde
 UPLOAD_COMPLETE_PATH = "/internal/inspection-robot/uploads/{upload_id}/complete"
 EVENTS_PATH = "/internal/inspection-robot/events"
 SNAPSHOT_PATH = "/internal/inspection-robot/snapshot/{command_id}"
+SYNC_REQUEST_PATH = "/internal/inspection-robot/sync-requests"
 # WS 路径由平台固定，可配的是它前面的根（ws_base）。
 WS_PATH = "/ws/inspection-robot/agent"
 MEDIA_PATH = "/media"
