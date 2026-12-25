@@ -376,14 +376,14 @@ class UploadManager:
 
         真正的遍历与拉取由平台执行：上传仍走平台下发的 start_upload 指令。
         """
-        response = await self._http().post(
+        response = await self._request(
+            "POST",
             SYNC_REQUEST_PATH,
             json={"source": source, "task_run_id": task_run_id},
         )
         self._raise_for_status(response, "请求平台同步")
         data = response.json()
         return dict(data) if isinstance(data, dict) else {}
-
 
     async def _fetch_status(self, job: UploadJob) -> dict[str, Any]:
         url = UPLOAD_STATUS_PATH.format(upload_id=job.upload_id)

@@ -172,3 +172,55 @@ async def test_failed_sync_writes_alert(sqlite_factory, monkeypatch):
 
     assert len(alerts) == 1
     assert alerts[0].source == "sync_after_inspection"
+
+
+@pytest.mark.no_database
+async def test_pending_key_supports_128_char_task_run_id(sqlite_factory):
+    long_tid = "t" * 128
+    service = mod.SyncAfterInspectionService()
+    assert len(service._pending_key(long_tid)) <= 128
+    service._save_pending(long_tid)
+    assert service._list_pending() == [long_tid]
+    service._clear_pending(long_tid)
+    assert service._list_pending() == []
+
+
+@pytest.mark.no_database
+async def test_uploader_request_sync_wraps_network_error():
+    import httpx
+    from app.cloud_agent.uploader import UploadManager
+
+    class BoomClient:
+        async def request(self, *args, **kwargs):
+            raise httpx.ConnectError("connection refused")
+
+    mgr = object.__new__(UploadManager)
+    mgr._client = BoomClient()
+    with pytest.raises(UploadFailed):
+        await mgr.request_sync(source="robot_manual")
+
+
+@pytest.mark.no_database
+async def test_pending_key_supports_128_char_task_run_id(sqlite_factory):
+    long_tid = "t" * 128
+    service = mod.SyncAfterInspectionService()
+    assert len(service._pending_key(long_tid)) <= 128
+    service._save_pending(long_tid)
+    assert service._list_pending() == [long_tid]
+    service._clear_pending(long_tid)
+    assert service._list_pending() == []
+
+
+@pytest.mark.no_database
+async def test_uploader_request_sync_wraps_network_error():
+    import httpx
+    from app.cloud_agent.uploader import UploadManager
+
+    class BoomClient:
+        async def request(self, *args, **kwargs):
+            raise httpx.ConnectError("connection refused")
+
+    mgr = object.__new__(UploadManager)
+    mgr._client = BoomClient()
+    with pytest.raises(UploadFailed):
+        await mgr.request_sync(source="robot_manual")

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -42,6 +43,7 @@ class SyncAfterInspectionService:
         self.max_track_seconds = 24 * 3600.0
         self._status_fn: StatusFn | None = None
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._dir_cache: dict[str, Path] = {}
 
     # ---------------- 对外接口 ----------------
 
@@ -143,15 +145,18 @@ class SyncAfterInspectionService:
             raise
         finally:
             self._tasks.pop(task_run_id, None)
+            self._dir_cache.pop(task_run_id, None)
 
-    @staticmethod
-    def _task_folder_ready(task_run_id: str) -> bool:
-        root = CAMS_ROOT
-        if not root.is_dir():
-            return False
-        for directory in root.iterdir():
-            if not directory.is_dir():
-                continue
+    def _task_folder_ready(self, task_run_id: str) -> bool:
+        # 找到目录后缓存路径：后续轮询只查该任务目录，避免每秒把历史几千个 task.json 全读一遍
+        cached = self._dir_cache.get(task_run_id)
+        if cached is not None:
+            candidates = [cached]
+        elif CAMS_ROOT.is_dir():
+            candidates = [p for p in CAMS_ROOT.iterdir() if p.is_dir()]
+        else:
+            candidates = []
+        for directory in candidates:
             manifest_path = directory / "task.json"
             try:
                 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -161,31 +166,39 @@ class SyncAfterInspectionService:
                 continue
             if str(manifest.get("taskRunId") or "") != str(task_run_id):
                 continue
+            self._dir_cache[task_run_id] = directory
             if not manifest.get("finishedAt"):
                 return False
             return not list(directory.glob("*/.inspection.records"))
+        if cached is not None:
+            self._dir_cache.pop(task_run_id, None)
         return False
 
     # ---------------- 持久化 ----------------
 
     @staticmethod
-    def _save_pending(task_run_id: str) -> None:
+    def _pending_key(task_run_id: str) -> str:
+        # taskRunId 最长可达 128 字符，ui_config.key 上限也是 128：哈希后固定 43 字符防超长
+        digest = hashlib.sha256(task_run_id.encode("utf-8")).hexdigest()[:32]
+        return f"{SYNC_KEY_PREFIX}{digest}"
+
+    @classmethod
+    def _save_pending(cls, task_run_id: str) -> None:
         factory = get_session_factory()
         with factory() as session:
-            row = session.get(ConfigEntry, f"{SYNC_KEY_PREFIX}{task_run_id}")
+            key = cls._pending_key(task_run_id)
+            row = session.get(ConfigEntry, key)
             if row is None:
-                row = ConfigEntry(
-                    key=f"{SYNC_KEY_PREFIX}{task_run_id}", value={}
-                )
+                row = ConfigEntry(key=key, value={})
                 session.add(row)
             row.value = {"task_run_id": task_run_id, "queued_at": utc_now_iso()}
             session.commit()
 
-    @staticmethod
-    def _clear_pending(task_run_id: str) -> None:
+    @classmethod
+    def _clear_pending(cls, task_run_id: str) -> None:
         factory = get_session_factory()
         with factory() as session:
-            row = session.get(ConfigEntry, f"{SYNC_KEY_PREFIX}{task_run_id}")
+            row = session.get(ConfigEntry, cls._pending_key(task_run_id))
             if row is not None:
                 session.delete(row)
                 session.commit()
