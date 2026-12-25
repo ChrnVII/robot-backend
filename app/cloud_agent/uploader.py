@@ -409,7 +409,11 @@ class UploadManager:
                 raise UploadCancelled
             try:
                 response = await self._request("PUT", url, content=chunk)
-            except httpx.HTTPError as exc:
+            except UploadFailed as exc:
+                # _request 把 httpx 网络传输异常包装成了 UploadFailed（__cause__ 保留原异常）：
+                # 这类抖动按设计重试；其他 UploadFailed（业务拒绝等）直接抛出不重试。
+                if not isinstance(exc.__cause__, httpx.HTTPError):
+                    raise
                 last_error = exc
             else:
                 if response.status_code < 400:
@@ -424,7 +428,7 @@ class UploadManager:
 
         raise UploadFailed(
             ErrorCode.INTERNAL, f"第 {index} 块重试 {RETRY_ATTEMPTS} 次仍失败：{last_error}"
-        )
+        ) from (last_error if isinstance(last_error, BaseException) else None)
 
     async def _complete(self, job: UploadJob, sha256_hex: str) -> None:
         response = await self._request(

@@ -413,6 +413,11 @@ def _rejection(response: httpx.Response) -> tuple[str | None, str | None]:
     if not isinstance(body, dict):
         return None, str(body)[:200]
 
+    # 平台现行错误体为顶层 {code, message, request_id}；保留 detail 兼容旧响应形状
+    top_code = body.get("code")
+    if isinstance(top_code, str) and top_code:
+        return top_code, str(body.get("message") or "")[:500]
+
     detail = body.get("detail")
     if isinstance(detail, dict):
         code = detail.get("code")
