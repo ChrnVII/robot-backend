@@ -264,7 +264,9 @@ async def start_enrollment(config: AgentConfig) -> EnrollStart:
         )
 
     payload = {
-        "hostname": config.name or socket.gethostname(),
+        # 与 WS hello 保持一致上报真实机器名：平台按 hostname 认领原节点，
+        # 若发自定义设备名称，hello 更新 hostname 后下次重注册就会匹配不上。
+        "hostname": socket.gethostname(),
         "os": "linux",
         "root_path": config.root or None,
         "tenant_code": tenant_code,
@@ -333,13 +335,14 @@ async def rotate(config: AgentConfig) -> Rotation:
             message="缺少企业编号（tenant_code）：请在配置里填平台登录时使用的企业编号",
         )
 
+    expected_old_token = config.token
     async with _client(config) as client:
         try:
             response = await client.post(
                 ENROLL_PATH,
                 json={
                     "agent_id": config.agent_id,
-                    "old_token": config.token,
+                    "old_token": expected_old_token,
                     "tenant_code": tenant_code,
                 },
             )
@@ -357,6 +360,12 @@ async def rotate(config: AgentConfig) -> Rotation:
         token = response.json().get("token")
         if not isinstance(token, str) or not token:
             return Rotation(code="unexpected_response")
+
+        # 请求在途时若已被重新注册/手工填凭据等流程写入新 token，这份用旧 token
+        # 换回来的结果已经过时，绝不能落盘覆盖掉刚生效的新凭据。
+        if config.token != expected_old_token:
+            logger.warning("轮换期间内存凭据已被其他流程更新，放弃写入本次轮换结果")
+            return Rotation(code="superseded", message="凭据已在轮换期间被更新")
 
         save(
             config,

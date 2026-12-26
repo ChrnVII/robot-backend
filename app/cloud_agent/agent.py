@@ -200,9 +200,15 @@ class CloudAgent(AgentObserver):
 
     def _apply_credentials(self, credentials: Credentials) -> None:
         self.config.server = self.config.server or credentials.server
-        self.config.token = self.config.token or credentials.token
-        self.config.agent_id = self.config.agent_id or credentials.agent_id
-        self.config.instance_id = self.config.instance_id or credentials.instance_id
+        # 这里传进来的就是当前平台槽里或刚签发的新凭据，必须覆盖内存中的旧值。
+        # 不能用 `or`：旧 token 被吊销后内存里仍是非空字符串，留旧值会拿旧 token 连 WS
+        # 换来 4401 → 旧 token 轮换 401 → 卡在 unauthorized，新凭据永远用不上。
+        if credentials.token:
+            self.config.token = credentials.token
+        if credentials.agent_id:
+            self.config.agent_id = credentials.agent_id
+        if credentials.instance_id:
+            self.config.instance_id = credentials.instance_id
         # 老槽里可能没有企业编号：补进来，否则下一次轮换会缺 tenant_code。
         self.config.tenant_code = self.config.tenant_code or (credentials.tenant_code or "")
         if not self.config.root:
