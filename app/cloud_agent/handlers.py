@@ -83,12 +83,16 @@ class LeaseKeeper:
     def _holder(self, session_id: str) -> str:
         return f"cloud:{session_id or 'adhoc'}"
 
-    async def ensure(self, session_id: str) -> str:
+    async def ensure(self, session_id: str, *, timeout: float | None = None) -> str:
         now = time.time()
         current = self._leases.get(session_id)
         if current is not None and now - current[1] < self.RENEW_AFTER:
             return current[0]
-        data = await self._backend.acquire_lease(self._holder(session_id))
+        data = (
+            await self._backend.acquire_lease(self._holder(session_id), timeout=timeout)
+            if timeout is not None
+            else await self._backend.acquire_lease(self._holder(session_id))
+        )
         lease_id = lease_id_of(data)
         self._leases[session_id] = (lease_id, now)
         return lease_id
@@ -172,6 +176,22 @@ async def _dispatch_arbitrated(
             ErrorCode.STALE,
             f"sequence {envelope.sequence} 落后于已执行序号，已丢弃（更新的指令已覆盖它）",
         )
+
+    if command is CommandName.CAMERA_PTZ:
+        # 云端为了让松手 stop 不被慢 start 堵住，会让 stop 绕开云端闸门直发。PTZ
+        # 在本地必须串行落到相机上，且进锁后重查 is_stale：若旧 start 排在 stop
+        # 之后才拿到执行权，会因序号落后被丢弃，绝不在停止之后又转起来。
+        # 注意不要把 snapshot / stream.start 放进这把锁：它们动辄数秒，会堵死转动。
+        async with ctx.arbiter.lock_for(("camera-ptz", envelope.target)):
+            if ctx.arbiter.is_stale(envelope):
+                raise AgentCommandError(
+                    ErrorCode.STALE,
+                    f"sequence {envelope.sequence} 落后于更新指令，PTZ 执行前丢弃",
+                )
+            result = await handler(payload, ctx)
+            ctx.arbiter.accept(envelope)
+            ctx.arbiter.remember(envelope, result)
+            return result
 
     result = await handler(payload, ctx)
     ctx.arbiter.accept(envelope)
@@ -371,6 +391,10 @@ async def _cancel_task(payload: dict[str, Any], ctx: HandlerContext) -> dict[str
 #: 与 `network_camera.py` 的方向枚举一致。
 PTZ_DIRECTIONS = frozenset({"up", "down", "left", "right", "zoom_in", "zoom_out", "stop"})
 
+#: PTZ 本地 HTTP（租约申请 + 指令下发）单项超时。单次 start 串行占锁最坏 ~2×1.5s=3s，
+#: 小于云端 stop 的 ~5s 总超时；本地回环正常响应在几十毫秒级，1.5s 已足够宽。
+PTZ_LOCAL_TIMEOUT = 1.5
+
 
 def _media(ctx: HandlerContext) -> MediaManager:
     if ctx.media is None:
@@ -404,9 +428,13 @@ def _ptz_speed(value: Any) -> float:
     return round(number / PTZ_SPEED_MAX, 3)
 
 
-async def _lease(ctx: HandlerContext, session_id: str) -> str:
+async def _lease(
+    ctx: HandlerContext, session_id: str, *, timeout: float | None = None
+) -> str:
     if ctx.leases is None:
         raise AgentCommandError(ErrorCode.INTERNAL, "本进程没有租约管理器")
+    if timeout is not None:
+        return await ctx.leases.ensure(session_id, timeout=timeout)
     return await ctx.leases.ensure(session_id)
 
 
@@ -475,8 +503,12 @@ async def _camera_ptz(payload: dict[str, Any], ctx: HandlerContext) -> dict[str,
 
     # 停止不走租约申请：本地人工握着控制权时申请会 409，而停止恰恰是那种
     # 必须无条件生效的命令（方案 §5.4）。机器人端的安全层对停止也不看租约。
+    # 本地调用统一用短超时（PTZ_LOCAL_TIMEOUT）：start 串行执行在 PTZ 锁内，若用
+    # 默认 8s 超时，慢 start 会把 stop 堵到超过云端 ~5s 超时（本地回环正常 <50ms）。
     lease_id = (
-        _stop_lease(ctx, session_id) if direct == "stop" else await _lease(ctx, session_id)
+        _stop_lease(ctx, session_id)
+        if direct == "stop"
+        else await _lease(ctx, session_id, timeout=PTZ_LOCAL_TIMEOUT)
     )
     result = await _backend(ctx).command(
         action="camera.ptz",
@@ -484,6 +516,7 @@ async def _camera_ptz(payload: dict[str, Any], ctx: HandlerContext) -> dict[str,
         lease_id=lease_id,
         idempotency_key=_optional_string(payload, "idempotency_key") or new_id(),
         trace_id=_optional_string(payload, "trace_id") or "",
+        timeout=PTZ_LOCAL_TIMEOUT,
     )
     return {"direct": direct, "state": str(result.get("state") or "succeeded"), "leaseId": lease_id}
 

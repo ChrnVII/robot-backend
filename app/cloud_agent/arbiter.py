@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -93,6 +94,15 @@ class CommandArbiter:
     def __post_init__(self) -> None:
         self._results: dict[str, _Entry] = {}
         self._sequences: dict[tuple[str, str], int] = {}
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def lock_for(self, key: tuple[str, str]) -> asyncio.Lock:
+        """按执行目标取一把协程锁（当前用于 PTZ：让并发到站的 start/stop 串行落到相机上）。"""
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
 
     # --- 判定 -----------------------------------------------------------
 
@@ -122,9 +132,11 @@ class CommandArbiter:
         return last is not None and envelope.sequence <= last
 
     def accept(self, envelope: Envelope) -> None:
-        """执行成功后推进该分组的序号。"""
+        """执行成功后推进该分组的序号（只前进不回退）。"""
         if envelope.sequence > 0:
-            self._sequences[envelope.group] = envelope.sequence
+            last = self._sequences.get(envelope.group, 0)
+            if envelope.sequence > last:
+                self._sequences[envelope.group] = envelope.sequence
 
     def remember(self, envelope: Envelope, result: dict[str, Any]) -> None:
         now = self.clock()

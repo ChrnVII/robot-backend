@@ -117,9 +117,11 @@ class LocalBackend:
 
     # --- 租约 -----------------------------------------------------------
 
-    async def acquire_lease(self, holder: str, mode: str = "manual_remote") -> dict[str, Any]:
+    async def acquire_lease(
+        self, holder: str, mode: str = "manual_remote", *, timeout: float | None = None
+    ) -> dict[str, Any]:
         data = await self._call(
-            "POST", "/api/v1/control/leases", json={"holder": holder, "mode": mode}
+            "POST", "/api/v1/control/leases", json={"holder": holder, "mode": mode}, timeout=timeout
         )
         if not isinstance(data, dict) or not lease_id_of(data):
             raise AgentCommandError(ErrorCode.INTERNAL, f"租约响应里没有 leaseId：{data!r}")
@@ -147,6 +149,7 @@ class LocalBackend:
         idempotency_key: str,
         trace_id: str,
         target: str = "camera",
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         body = {
             "target": target,
@@ -157,7 +160,7 @@ class LocalBackend:
             "traceId": trace_id[:120],
             "payload": payload,
         }
-        data = await self._call("POST", "/api/v1/devices/commands", json=body)
+        data = await self._call("POST", "/api/v1/devices/commands", json=body, timeout=timeout)
         return data if isinstance(data, dict) else {"raw": data}
 
     # --- 只读查询 -------------------------------------------------------

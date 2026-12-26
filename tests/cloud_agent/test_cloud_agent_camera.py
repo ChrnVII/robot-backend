@@ -25,14 +25,14 @@ class FakeBackend:
         self.snapshot_calls: list[str | None] = []
         self.preset_response = {"items": [{"presetId": 1, "name": "P1"}], "cameraId": "VAR-1"}
 
-    async def acquire_lease(self, holder: str, mode: str = "manual_remote") -> dict:
+    async def acquire_lease(self, holder: str, mode: str = "manual_remote", *, timeout=None) -> dict:
         self.leases.append(holder)
         return {"leaseId": f"lease-{len(self.leases)}", "mode": mode}
 
     async def release_lease(self, lease_id: str, reason: str = "released") -> None:
         self.released.append(lease_id)
 
-    async def command(self, *, action: str, payload: dict, lease_id: str, idempotency_key: str, trace_id: str, target: str = "camera") -> dict:
+    async def command(self, *, action: str, payload: dict, lease_id: str, idempotency_key: str, trace_id: str, target: str = "camera", timeout=None) -> dict:
         self.commands.append(
             {
                 "action": action,
@@ -136,7 +136,7 @@ async def test_ptz_stop_forces_stop_direction():
 class LocallyHeldBackend(FakeBackend):
     """本地人工正握着控制权：申请租约一律 409。"""
 
-    async def acquire_lease(self, holder: str, mode: str = "manual_remote") -> dict:
+    async def acquire_lease(self, holder: str, mode: str = "manual_remote", *, timeout=None) -> dict:
         self.leases.append(holder)
         raise AgentCommandError(ErrorCode.CONTROL_HELD, "本地人工操作中")
 

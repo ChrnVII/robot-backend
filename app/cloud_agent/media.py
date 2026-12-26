@@ -10,7 +10,7 @@
     本地文本帧    {"t":"config",...}               →  Message(type=media_config)
     本地错误帧    {"t":"error",...}                →  会话失败，如实回错误码
 
-不解释帧内容、不重打包、不转码。`RESET` 位由云端按 `need_keyframe` 打标，
+不解释帧内容、不重打包、不转码。`RESET` 位由云端在观众侧丢帧重同步时打标，
 agent 不参与——否则同一套丢帧逻辑要在三个地方各写一遍。
 
 为什么是独立的 WS 而不是复用控制连接：媒体帧会把控制帧堵在后面（TCP 队头），
@@ -138,13 +138,18 @@ class MediaError(Exception):
 #: 这些故障等一会儿会自己好：本机后端重启、端口暂时没起。
 RETRYABLE_CODES = frozenset({"backend_unreachable"})
 
-#: 云端**主动**结束会话时的关闭码。
+#: 云端**明确废弃这条会话**时的关闭码：重连一万次也一样，必须收敛。
 #:
-#: 1000 = 正常关闭（空闲回收 / 管理员终止 / 服务重启），4403 = 这条会话不属于
-#: 本机，4404 = 会话已被云端回收。这三种重连一万次也一样，必须收敛——否则每关
-#: 一个会话就在机器人上留一个永久重试的僵尸任务，日志里只看得到 4404。
-#: 反过来说，1001/1006/1012 这类是链路断了，属于可重连。
-TERMINAL_CLOSE_CODES = frozenset({1000, 4403, 4404})
+#: 1000 不再一概视为终态：服务重启、滚动升级、网关排空也会用 1000 正常关连接，
+#: 过去这会把上行任务永久打死（云端会话其实还在）。现在的约定是：
+#: - 空闲回收/管理员停流：云端先发自描述的 `media_control stop`（置 `_terminal`），
+#:   老云端没发时 agent 按 1000 重连一次，会话真被回收会收到 4404 立即收敛；
+#: - 重启/网络抖动：1000/1006 走退避重连，云端恢复后画面自己回来。
+#: 4401 表示设备凭据被拒/注销踢流：媒体会话同样不该原地重连（凭据轮换与新会话由控制通道驱动）。
+TERMINAL_CLOSE_CODES = frozenset({4401, 4403, 4404})
+
+#: 云端 keyframe 控制帧最小响应间隔（秒）。防止旧版云端满队列刷屏打爆本地档位门。
+KEYFRAME_REQUEST_MIN_INTERVAL = 3.0
 
 
 @dataclass
@@ -225,6 +230,7 @@ class MediaSession:
         self._failure: MediaError | None = None
         #: 云端明确要求结束（`media_control stop`）：置位后不再重连。
         self._terminal = False
+        self._last_keyframe_request_at = 0.0
 
     # --- 生命周期 -------------------------------------------------------
 
@@ -264,13 +270,16 @@ class MediaSession:
         logger.info("媒体会话 %s 结束（%s），共 %d 帧", self.session_id, reason, self.stats.frames)
 
     def request_keyframe(self) -> None:
-        """云端要求重新出关键帧。
+        """云端要求重新出关键帧（主要用于新观众进场），做限频保护。
 
-        本地预览通道是单向的（server → client），没法命令相机立刻出 IDR，
-        所以真正的恢复靠 GOP（1s 内必有下一个关键帧）。这里能做的、也确实
-        有用的一件事：**别再跳过下一段 GOP**——如果正好处在抽帧档位，
-        请求之后立刻恢复满帧率，否则用户要等 {stride} 个 GOP 才看到画面。
+        本地预览通道是单向的，没法命令相机立刻出 IDR；这里能做的是下一段 GOP
+        不再跳过。必须限频：旧版云端在拥塞时每秒可能发来几十条 keyframe 请求，
+        若不限频，抽帧档会被一直顶在满帧率上，越拥塞越占带宽。
         """
+        now = time.monotonic()
+        if now - self._last_keyframe_request_at < KEYFRAME_REQUEST_MIN_INTERVAL:
+            return
+        self._last_keyframe_request_at = now
         self.gate.request_keyframe()
         logger.debug("会话 %s 请求关键帧：下一段 GOP 不再跳过", self.session_id)
 
@@ -299,7 +308,7 @@ class MediaSession:
         # 平台换前缀时只改配置，不用在三个文件里找硬编码字符串。
         return self.config.media_ws_url
 
-    def _local_url(self) -> str:
+    def _local_url(self, *, include_token: bool = True) -> str:
         # 用 urlsplit 取 netloc，而不是字符串切分：backend_url 若被写成
         # `http://host:8100/api` 这类带前缀的形式，切分出来的 host 会把 path
         # 一起带上，拼成 `/api/ws/camera/preview`，永远连不上。
@@ -312,11 +321,27 @@ class MediaSession:
         query: dict[str, str] = {}
         if self.camera_id:
             query["cameraId"] = self.camera_id
-        token = self._local_token()
+        token = self._local_token() if include_token else ""
         if token:
             query["accessToken"] = token
         suffix = f"?{urlencode(query)}" if query else ""
         return f"{scheme}://{netloc}{LOCAL_PREVIEW_PATH}{suffix}"
+
+    @staticmethod
+    def _describe_local_error(exc: Exception) -> str:
+        """把本地建链失败原因翻译成人话，但错误码仍走协议枚举 `backend_unreachable`。"""
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status is None:
+            status = getattr(exc, "status_code", None)
+        if status in (401, 403):
+            return f"本地预览鉴权被拒（HTTP {status}），检查 JWT 密钥是否与本地 backend 一致或配置 backend_token"
+        if status is not None:
+            return f"本地预览握手返回 HTTP {status}，检查 backend_url 端口/地址"
+        if isinstance(exc, ConnectionRefusedError) or getattr(exc, "errno", None) in (111, 10061):
+            return "本地预览连接被拒绝，检查本地 backend 是否监听该端口及网络命名空间"
+        if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+            return "本地预览连接超时"
+        return str(exc)
 
     def _local_token(self) -> str:
         """本机 backend 开了鉴权时需要它。取不到就让后端回 1008 —— 报错要具体。"""
@@ -347,7 +372,16 @@ class MediaSession:
                 self.stats.last_error = f"{exc.code}: {exc.message}"
                 logger.info("媒体会话 %s 暂时不可用，稍后重连：%s", self.session_id, exc.message)
             except ConnectionClosed as exc:
+                # websockets 的 async for 只吞 1000/1001；4401/4403/4404 会以
+                # ConnectionClosedError 抛出并跳过 _connect_once 里的 code 判断。
+                # 必须在异常分支里再查一次终态码和 _terminal，否则会无限重连已删会话。
                 self.stats.last_error = f"connection closed: {exc}"
+                if self._terminal or (exc.code is not None and exc.code in TERMINAL_CLOSE_CODES):
+                    self._stop.set()
+                    logger.info(
+                        "媒体会话 %s 收到终态关闭（code=%s），不再重连", self.session_id, exc.code
+                    )
+                    return
                 logger.info("媒体会话 %s 断开：%s", self.session_id, exc)
             except Exception as exc:  # noqa: BLE001 - 任何异常都走重连
                 self.stats.last_error = str(exc)
@@ -375,20 +409,24 @@ class MediaSession:
         停在"画面停滞"，而且机器人再也不会自己恢复。所以用 wait(FIRST_COMPLETED)
         并在任一条结束时取消另一条，再由 `_run_upstream` 决定重连还是收敛。
         """
-        cloud = await self._open_cloud()
+        # 先连本地再连云端：本地连不上时不去跨公网白建一条云端 WS 再拆掉（每次
+        # 失败要少花 1 个广域网 RTT，也避免云端 session.upstream 反复附着/脱落刷屏）。
         try:
             local = await self._open_local()
         except Exception as exc:
-            await _close_quietly(cloud)
-            url = self._local_url()
-            # 一定把实际 URL 打出来：这类故障（端口错、协议错、指到了别的服务）
-            # 只有看到"连的是哪个地址"才排得下去。
-            logger.warning("本机预览连接失败 url=%s：%s", url, exc)
+            safe_url = self._local_url(include_token=False)  # 不把 accessToken 打进日志
+            reason = self._describe_local_error(exc)
+            logger.warning("本机预览连接失败 url=%s：%s", safe_url, reason)
             raise MediaError(
                 "backend_unreachable",
-                f"本机预览通道不可用（{url}）：{exc}",
+                f"本机预览通道不可用（{safe_url}）：{reason}",
                 retry=True,
             ) from exc
+        try:
+            cloud = await self._open_cloud()
+        except Exception:
+            await _close_quietly(local)
+            raise
 
         self._cloud = cloud
         pumps = {
