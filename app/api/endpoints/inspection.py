@@ -14,7 +14,6 @@ from app.common.responses import ok, trace_of
 from app.common.local_folder import reveal_in_file_manager
 from app.schemas.inspection import StartInspectionRequest
 from app.services.inspection import InspectionService
-from app.services import inspection_compare as compare_service
 from app.services import inspection_report as report_service
 
 router = APIRouter()
@@ -98,12 +97,12 @@ async def generate_inspection_report(request: Request, folder: str) -> dict:
 
 @router.get("/inspections/tasks/{folder}/report", tags=["inspection"])
 def get_inspection_report(folder: str):
-    """直出 report.html，浏览器可直接打开/打印。"""
+    """直出 report.pdf（浏览器可直接预览/下载/打印）。"""
     directory = _task_folder(folder)
-    path = directory / "report" / "report.html"
+    path = directory / "report" / "report.pdf"
     if not path.is_file():
         raise AppError("报告尚未生成", code="REPORT_NOT_FOUND", status_code=404)
-    return FileResponse(path, media_type="text/html; charset=utf-8", filename="report.html")
+    return FileResponse(path, media_type="application/pdf", filename="report.pdf")
 
 
 @router.put("/inspections/tasks/{folder}/events/{event_id}/cage", tags=["inspection"])
@@ -118,63 +117,6 @@ async def update_inspection_event_cage(request: Request, folder: str, event_id: 
         raise AppError("事件不存在", code="NOT_FOUND", status_code=404) from error
     await asyncio.to_thread(report_service.build_report, directory, ocr=False)
     return ok({"event": event}, trace_of(request))
-
-
-@router.get("/inspections/tasks/{folder}/events/{event_id}/images/{filename}", tags=["inspection"])
-def get_inspection_event_image(folder: str, event_id: str, filename: str):
-    """事件结果图（双模型对比 HTML 内嵌引用；只允许事件目录内的 jpg）。"""
-    directory = _task_folder(folder)
-    for value in (event_id, filename):
-        if not value or "/" in value or "\\" in value or ".." in value:
-            raise ValidationFailed("非法的事件路径")
-    if not filename.lower().endswith((".jpg", ".jpeg")):
-        raise ValidationFailed("仅支持 jpg 图片")
-    event_root = (directory / "events" / event_id).resolve()
-    path = (event_root / filename).resolve()
-    if path.parent != event_root or not path.is_file():
-        raise AppError("事件图片不存在", code="NOT_FOUND", status_code=404)
-    return FileResponse(path, media_type="image/jpeg")
-
-
-@router.post("/inspections/compare", tags=["inspection"])
-async def generate_inspection_compare(request: Request, body: dict) -> dict:
-    """双模型对比（方式 A）：选两个已完成任务，生成 compare.html + compare.json。"""
-    folder_a = str((body or {}).get("folderA") or "").strip()
-    folder_b = str((body or {}).get("folderB") or "").strip()
-    if not folder_a or not folder_b:
-        raise ValidationFailed("请选择两个任务文件夹")
-    if folder_a == folder_b:
-        raise ValidationFailed("请选择两个不同的任务")
-    for folder in (folder_a, folder_b):
-        _task_folder(folder)
-    payload = await asyncio.to_thread(compare_service.build_comparison, _cams_root(), folder_a, folder_b)
-    return ok({
-        "folderA": folder_a,
-        "folderB": folder_b,
-        "generatedAt": payload["generatedAt"],
-        "tasks": payload["tasks"],
-        "classes": payload["classes"],
-        "layers": payload["layers"],
-        "cages": payload["cages"],
-        "htmlUrl": f"/api/v1/inspections/compare/{folder_a}/{folder_b}",
-    }, trace_of(request))
-
-
-@router.get("/inspections/compare/{folder_a}/{folder_b}", tags=["inspection"])
-def get_inspection_compare(folder_a: str, folder_b: str):
-    """直出对比 HTML，供 iframe 预览/打印。"""
-    try:
-        directory_a = report_service.resolve_task_folder(_cams_root(), folder_a)
-        directory_b = report_service.resolve_task_folder(_cams_root(), folder_b)
-    except ValueError as error:
-        raise ValidationFailed(str(error)) from error
-    except FileNotFoundError as error:
-        raise AppError("任务文件夹不存在", code="NOT_FOUND", status_code=404) from error
-    del directory_a, directory_b
-    path = compare_service.comparison_output_dir(_cams_root(), folder_a, folder_b) / "compare.html"
-    if not path.is_file():
-        raise AppError("对比结果尚未生成", code="REPORT_NOT_FOUND", status_code=404)
-    return FileResponse(path, media_type="text/html; charset=utf-8", filename="compare.html")
 
 
 @router.get("/inspections/{task_run_id}", tags=["inspection"])

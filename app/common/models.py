@@ -64,13 +64,50 @@ def model_profile(settings: Mapping[str, Any]) -> dict[str, Any] | None:
     for key, cameras in dict(raw.get("group_rules") or {}).items():
         if isinstance(cameras, (list, tuple)):
             group_rules[str(key)] = [str(item) for item in cameras]
+    def _range(value):
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            left, right = float(value[0]), float(value[1])
+            if 0 <= left < right <= 1:
+                return [left, right]
+        return None
+
+    cage_gate = None
+    raw_gate = raw.get("cage_gate")
+    if isinstance(raw_gate, Mapping):
+        gate_range = _range(raw_gate.get("center_range")) or [0.38, 0.62]
+        try:
+            gate_score = float(raw_gate.get("min_score", 0.70))
+        except (TypeError, ValueError):
+            gate_score = 0.70
+        cage_gate = {
+            "camera": str(raw_gate.get("camera") or "cam05"),
+            "centerRange": gate_range,
+            "minScore": min(1.0, max(0.0, gate_score)),
+        }
+
+    def _optional_float(key):
+        value = raw.get(key)
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed > 0 else None
+
     return {
         "inference": inference if inference in {"single", "paired"} else "single",
         "saveStrategy": strategy if strategy in {"change", "group"} else "change",
         "pairedInputs": paired_inputs,
+        "detectCameras": [str(item) for item in (raw.get("detect_cameras") or [])],
         "triggerClasses": [str(item) for item in (raw.get("trigger_classes") or [])],
         "trustedTriggerCameras": [str(item) for item in (raw.get("trusted_trigger_cameras") or [])],
         "groupRules": group_rules,
+        "cageGate": cage_gate,
+        "targetCenterRange": _range(raw.get("target_center_range")),
+        "captureFps": _optional_float("capture_fps"),
+        "mergeGapSeconds": _optional_float("merge_gap_seconds"),
+        "cagePeriodSeconds": _optional_float("cage_period_seconds"),
     }
 
 

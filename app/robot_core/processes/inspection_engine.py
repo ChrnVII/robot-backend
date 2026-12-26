@@ -17,6 +17,8 @@ from app.robot_core.inference import (InferenceRuntime, build_configured_adapter
                                        capability_profile, configured_model_settings,
                                        default_capability)
 from app.robot_core.inspection.frames import FrameEvidenceWriter, frame_settings
+from app.robot_core.inspection.cage_evidence import CageEvidenceWriter
+from app.robot_core.inspection.cage_sync import is_centered as cage_is_centered, recognize_number as recognize_cage_number
 from app.robot_core.inspection.group_evidence import GroupEvidenceWriter, group_settings
 from app.robot_core.inspection.manifest import update_task_manifest, write_task_manifest
 from app.robot_core.inspection.output import InspectionOutput
@@ -250,29 +252,6 @@ def _missing_roles(main, sub):
     return roles
 
 
-def split_paired_detections(detections, left_width, right_width, right_height):
-    """把拼接宽图上的检测框按中心 x 拆回左右两路，坐标各自映射回本路画幅。"""
-    left, right = [], []
-    for det in detections or []:
-        bbox = det.get('bbox_xyxy') or ()
-        if len(bbox) != 4:
-            continue
-        x1, y1, x2, y2 = (float(value) for value in bbox[:4])
-        center_x = (x1 + x2) / 2.0
-        if center_x < left_width:
-            item = dict(det)
-            item['bbox_xyxy'] = [max(0.0, min(float(left_width), x1)), max(0.0, y1),
-                                 max(0.0, min(float(left_width), x2)), max(0.0, y2)]
-            left.append(item)
-        else:
-            item = dict(det)
-            item['bbox_xyxy'] = [max(0.0, x1 - left_width), max(0.0, y1),
-                                 max(0.0, min(float(right_width), x2 - left_width)),
-                                 max(0.0, min(float(right_height), y2))]
-            right.append(item)
-    return left, right
-
-
 def _predict(runtime, requests, stop_event):
     """批量推理；运行时没有批量能力（含测试替身）时退化为逐帧，且可被停止打断。"""
     batch_predict = getattr(runtime, 'predict_batch', None)
@@ -329,10 +308,24 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     capability = str(capability or default_capability(config) or 'heat_stress_detection').strip()
     cameras = _camera_config(config, mode, camera_ids)
     settings = inspection_settings(config)
+    model_profile = capability_profile(config.values, capability) if pipeline == 'frames' else None
+    cage_mode = bool(model_profile and model_profile.get('cageGate')
+                     and model_profile.get('detectCameras')
+                     and model_profile.get('saveStrategy') == 'group')
+    group_mode = bool(model_profile and model_profile.get('saveStrategy') == 'group'
+                      and model_profile.get('groupRules'))
+    if model_profile and pipeline != 'frames':
+        raise ValueError('成组检测模型只支持检测（pipeline=frames），不能用于采集/只录像')
     # 检测频率随路数分档：路越多，单路检测频率越低，总推理量保持恒定。
     profile = resolve_profile(settings, len(cameras))
     capture_fps = profile['capture_fps']
-    urls = {key: (camera_url(value), camera_url(value, detection=True)) for key, value in cameras.items()}
+    if cage_mode and model_profile.get('captureFps'):
+        capture_fps = float(model_profile['captureFps'])
+    # frames 模式：主码流解码取帧（不录像、不开子码流），满足 1280×720 推理与笼号识别。
+    if pipeline == 'frames':
+        urls = {key: (camera_url(value), None) for key, value in cameras.items()}
+    else:
+        urls = {key: (camera_url(value), camera_url(value, detection=True)) for key, value in cameras.items()}
     directory = Path(output_directory) if output_directory else task_directory(config, task_name, task_run_id)
     directory.mkdir(parents=True, exist_ok=True)
     stop = threading.Event()
@@ -344,9 +337,10 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     # camera_waiting 与 camera_errors 分开：前者只是"还没收到数据"，后者才是真实故障。
     status.update(camera_waiting={}, camera_disabled={},
                   camera_total=len(cameras) * (2 if records_video else 1), camera_ready=0)
-    status.update(recording_stream='main' if records_video else None, detection_stream='sub',
+    detection_stream = 'main' if pipeline == 'frames' else 'sub'
+    status.update(recording_stream='main' if records_video else None, detection_stream=detection_stream,
                   capture_fps=capture_fps, video_time_basis='host_arrival_estimate',
-                  bbox_coordinate_space='substream_pixels')
+                  bbox_coordinate_space='mainstream_pixels' if detection_stream == 'main' else 'substream_pixels')
     output = InspectionOutput(directory, status, cameras)
     #: 每路一个 recorder（一个单轨 MKV、一个写盘线程），互不影响；frames 模式没有。
     recorders: dict[str, InspectionRecorder] = {}
@@ -360,15 +354,28 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     evidence = None
     # 单元测试的配置可能没有 robot 段；入库只用于 media_assets.robot_id，缺了不该让任务起不来。
     robot_id = str((config.values.get('robot') or {}).get('robot_id') or '')
-    model_profile = capability_profile(config.values, capability) if pipeline == 'frames' else None
-    paired_mode = bool(model_profile and model_profile.get('inference') == 'paired'
-                       and model_profile.get('pairedInputs'))
-    group_mode = bool(model_profile and model_profile.get('saveStrategy') == 'group'
-                      and model_profile.get('groupRules'))
-    if paired_mode and pipeline != 'frames':
-        raise ValueError('paired 模型只支持检测（pipeline=frames），不能用于采集/只录像')
+    detect_cameras = list(cameras)
+    cage_gate = (model_profile or {}).get('cageGate') or {}
+    cage_camera = str(cage_gate.get('camera') or 'cam05')
+    cage_range = tuple(cage_gate.get('centerRange') or (0.38, 0.62))
+    cage_min_score = float(cage_gate.get('minScore') or 0.70)
+    target_range = tuple((model_profile or {}).get('targetCenterRange') or (0.38, 0.62))
+    if cage_mode:
+        targets = {str(item) for item in (model_profile.get('detectCameras') or [])}
+        detect_cameras = [key for key in cameras if key in targets]
+        if not detect_cameras:
+            raise ValueError('模型 detect_cameras 与本次任务相机无交集')
     if pipeline == 'frames':
-        if group_mode:
+        if cage_mode:
+            evidence = CageEvidenceWriter(
+                directory, list(cameras), group_settings(config),
+                group_rules=model_profile.get('groupRules'),
+                trigger_classes=model_profile.get('triggerClasses'),
+                cage_camera=cage_camera,
+                merge_gap_seconds=float(model_profile.get('mergeGapSeconds') or 7.36),
+                task_run_id=task_run_id, robot_id=robot_id,
+                capability=capability, persist=persist)
+        elif group_mode:
             evidence = GroupEvidenceWriter(directory, list(cameras), group_settings(config),
                                            group_rules=model_profile.get('groupRules'),
                                            trigger_classes=model_profile.get('triggerClasses'),
@@ -386,6 +393,7 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                                           task_run_id=task_run_id, robot_id=robot_id,
                                           capability=capability, persist=None)
     counts = dict.fromkeys(cameras, 0)
+    processed_counts = dict.fromkeys(cameras, 0)
     last_counts = {}
     next_detection = dict.fromkeys(cameras, 0.0)
     stale_frames = dict.fromkeys(cameras, 0)
@@ -417,14 +425,18 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                     'sha256': str(model_settings.get('sha256') or ''),
                 }
                 break
+    model_conf = float(model_info.get('conf') or 0.0) if model_info else 0.0
+    status['detect_cameras'] = list(detect_cameras) if cage_mode else None
     try:
         write_task_manifest(directory, {
             'taskRunId': task_run_id, 'taskName': task_name, 'mode': mode, 'pipeline': pipeline,
             'capability': capability,
             'model': model_info,
             'saveStrategy': 'group' if group_mode else 'single',
-            'inferenceMode': 'paired' if paired_mode else 'single',
-            'pairedInputs': [list(pair) for pair in (model_profile or {}).get('pairedInputs') or []],
+            'inferenceMode': 'single',
+            'detectCameras': list(detect_cameras) if cage_mode else list(cameras),
+            'cageGate': dict(cage_gate) if cage_mode else None,
+            'captureFps': capture_fps,
             'cameraIds': list(cameras),
             'startedAt': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
             'state': 'starting',
@@ -457,7 +469,8 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
             stats[key] = dict(
                 main=main.stats() if main is not None else {},
                 sub=sub.stats() if sub is not None else {},
-                processed=counts[key],
+                detect=(not cage_mode) or key in detect_cameras,
+                processed=processed_counts[key] if cage_mode else counts[key],
                 images=images.get(key, 0),
                 labels=last_counts.get(key, {}),
                 overwritten_frames=slot.dropped if slot is not None else 0,
@@ -467,127 +480,123 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
             )
         return stats
 
-    pairs: list[tuple[str, str]] = []
-    if paired_mode:
-        for pair in (model_profile or {}).get('pairedInputs') or []:
-            left, right = str(pair[0]), str(pair[1])
-            if left in cameras and right in cameras and left != right:
-                pairs.append((left, right))
-        if not pairs:
-            raise RuntimeError('paired profile 缺少有效的 paired_inputs')
+    def filter_cage_detections(detections, width):
+        """目标框中心须在 38%～62%（target-tol 0.12），且置信度严格大于 conf。"""
+        kept = []
+        for det in detections or []:
+            bbox = det.get('bbox_xyxy') or ()
+            if len(bbox) != 4:
+                continue
+            center = (float(bbox[0]) + float(bbox[2])) / 2.0 / max(1.0, float(width))
+            if not (target_range[0] <= center <= target_range[1]):
+                continue
+            if float(det.get('confidence') or 0) <= model_conf:
+                continue
+            item = dict(det)
+            item['center_x'] = round(center, 4)
+            kept.append(item)
+        return kept
 
-    max_pair_skew_ms = 1500.0
-
-    def run_paired_tick(now, max_batch):
-        """同层配对推理：两路左右拼 2560×720 送一次模型，半幅拆回各路。
-
-        返回本轮是否消耗了帧（没有可取帧时调用方会短暂 sleep）。
-        """
+    def run_cage_tick(now, max_frames):
+        """下视角死鸡：cam05 笼号居中才推理，仅奇数 cam 推理，按 (层,笼号) 合并落盘。"""
         consumed_any = False
-        due_pairs = [(left, right) for (left, right) in pairs
-                     if now >= next_detection[left] and left not in disabled and right not in disabled
-                     and left in ready_cameras and right in ready_cameras]
-        if not due_pairs:
-            return False
-        taken = []
-        for left, right in due_pairs:
-            if len(taken) >= max_batch:
+        due = [key for key in active if now >= next_detection[key]]
+        due.sort(key=lambda key: next_detection[key])
+        taken: dict[str, tuple[Any, dict, float]] = {}
+        for key in due:
+            if len(taken) >= max_frames:
                 break
             if (stop_event is not None and stop_event.is_set()) or (
                     duration_seconds > 0 and time.monotonic() - started >= duration_seconds):
                 break
-            slot_l, slot_r = slots.get(left), slots.get(right)
-            if slot_l is None or slot_r is None:
+            slot = slots.get(key)
+            if slot is None:
                 continue
-            item_l = slot_l.take(timeout=0)
-            if item_l is None:
-                continue
-            item_r = slot_r.take(timeout=0)
-            if item_r is None:
+            item = slot.take(timeout=0)
+            if item is None:
                 continue
             consumed_any = True
-            (frame_l, timing_l), pts_l, _ = item_l
-            (frame_r, timing_r), pts_r, _ = item_r
-            now_mono = time.monotonic()
-            if (now_mono - timeline.monotonic_at(pts_l) > settings['max_frame_age_seconds'] or
-                    timing_l['detection_session'] != sub_readers[left].sessions):
-                stale_frames[left] += 1
+            (frame, timing), pts, _ = item
+            if (time.monotonic() - timeline.monotonic_at(pts) > settings['max_frame_age_seconds'] or
+                    timing['detection_session'] != sub_readers[key].sessions):
+                stale_frames[key] += 1
                 continue
-            if (now_mono - timeline.monotonic_at(pts_r) > settings['max_frame_age_seconds'] or
-                    timing_r['detection_session'] != sub_readers[right].sessions):
-                stale_frames[right] += 1
-                continue
-            if abs(pts_l - pts_r) > max_pair_skew_ms:
-                stale_frames[left] += 1
-                stale_frames[right] += 1
-                continue
-            next_detection[left] = time.monotonic() + 1 / capture_fps
-            next_detection[right] = next_detection[left]
-            image_l = frame_l.to_ndarray(format='bgr24')
-            image_r = frame_r.to_ndarray(format='bgr24')
-            if image_l.shape[0] != image_r.shape[0]:
-                import cv2
-                width = max(1, int(round(image_r.shape[1] * image_l.shape[0] / image_r.shape[0])))
-                image_r = cv2.resize(image_r, (width, image_l.shape[0]))
-            taken.append((left, right, image_l, image_r, timing_l, timing_r, pts_l, pts_r))
-        if not taken:
-            return consumed_any
-        requests = []
-        for left, right, image_l, image_r, *_ in taken:
-            import numpy as np
-            combined = np.hstack([image_l, image_r])
-            requests.append(InferenceRequest(capability=capability,
-                                             asset_id=f'{left}+{right}-{counts[left] + 1}',
-                                             task_run_id=task_run_id,
-                                             context={'image': combined}))
-        responses = _predict(runtime, requests, stop_event)
-        evidence_items = []
-        for index, (left, right, image_l, image_r, timing_l, timing_r, pts_l, pts_r) in enumerate(taken):
-            response = responses[index] if index < len(responses) else None
-            if response is None:
-                continue
-            if response.status != 'ok':
-                inference_failures[left] += 1
-                inference_failures[right] += 1
-                if inference_failures[left] >= 3:
-                    disable_camera(left, f'推理失败：{response.status}')
-                if inference_failures[right] >= 3:
-                    disable_camera(right, f'推理失败：{response.status}')
-                continue
-            inference_failures[left] = 0
-            inference_failures[right] = 0
-            raw = dict(response.result or {})
-            left_dets, right_dets = split_paired_detections(
-                raw.get('detections'), image_l.shape[1], image_r.shape[1], image_r.shape[0])
-            base_meta = {key: raw[key] for key in ('model_id', 'model_version', 'model_sha256', 'latency_ms')
-                         if key in raw}
-            for camera_id, image, timing, pts, dets in (
-                    (left, image_l, timing_l, pts_l, left_dets),
-                    (right, image_r, timing_r, pts_r, right_dets)):
-                counts[camera_id] += 1
-                counts_by_label = {}
-                for det in dets:
-                    label = str(det.get('label') or '')
-                    counts_by_label[label] = counts_by_label.get(label, 0) + 1
-                result = {**base_meta, 'detections': dets, 'count_by_label': counts_by_label,
-                          'pairedWith': right if camera_id == left else left}
-                last_counts[camera_id] = counts_by_label
-                record = dict(camera_id=camera_id, frame_id=counts[camera_id], pts=pts, **timing,
-                              w=image.shape[1], h=image.shape[0], **result)
-                output.add(record)
-                channels[camera_id].publish(dict(t='det', **record))
-                if evidence is not None:
-                    evidence.write_live(camera_id, image, result)
-                    evidence_items.append((camera_id, image, result, counts[camera_id]))
-                status['processed'] += 1
-                status['positive'] += bool(dets)
-        if evidence is not None and evidence_items:
-            try:
-                created = evidence.process(evidence_items)
-                if created:
-                    status['lastEvents'] = created
-            except Exception as error:  # noqa: BLE001 - 存图失败不能中断检测
-                logger.warning('成组保存失败：%s', error)
+            next_detection[key] = time.monotonic() + 1 / capture_fps
+            if key in recorders:
+                timing['track_index'] = recorders[key].track_indices.get(key)
+            image = frame.to_ndarray(format='bgr24')
+            counts[key] += 1
+            taken[key] = (image, timing, pts)
+
+        gate_reading = None
+        if taken:
+            if cage_camera in taken:
+                reading = recognize_cage_number(taken[cage_camera][0], min_score=cage_min_score)
+                if (reading is not None and cage_is_centered(reading, cage_range)
+                        and reading.score >= cage_min_score):
+                    gate_reading = {'number': int(reading.number),
+                                    'centerX': round(float(reading.center_x), 4),
+                                    'score': round(float(reading.score), 4)}
+            status['cage'] = {'centered': gate_reading is not None, **(gate_reading or {})}
+            # 未进入推理的相机（偶数 cam、未居中时的奇数 cam）：只写预览与快照，不推理
+            infer_set = set(detect_cameras) if gate_reading is not None else set()
+            for key, (image, timing, pts) in taken.items():
+                if key in infer_set:
+                    continue
+                evidence.write_live(key, image, {})
+                evidence.observe(key, image, {}, counts[key])
+                last_counts[key] = {}
+            if gate_reading is not None:
+                batch = [(key, image, timing, pts) for key, (image, timing, pts) in taken.items()
+                         if key in infer_set]
+                batch = batch[:batch_size]
+                if batch:
+                    requests = [InferenceRequest(capability=capability,
+                                                 asset_id=f'{key}-{counts[key]}',
+                                                 task_run_id=task_run_id,
+                                                 context={'image': image})
+                                for key, image, _, _ in batch]
+                    responses = _predict(runtime, requests, stop_event)
+                    hits: list[tuple[str, list[dict[str, Any]]]] = []
+                    for index, (key, image, timing, pts) in enumerate(batch):
+                        response = responses[index] if index < len(responses) else None
+                        if response is None:
+                            continue
+                        if response.status != 'ok':
+                            inference_failures[key] += 1
+                            if inference_failures[key] >= 3:
+                                disable_camera(key, f'推理失败：{response.status}')
+                            continue
+                        inference_failures[key] = 0
+                        raw = dict(response.result or {})
+                        dets = filter_cage_detections(raw.get('detections'), image.shape[1])
+                        counts_by_label: dict[str, int] = {}
+                        for det in dets:
+                            label = str(det.get('label') or '')
+                            counts_by_label[label] = counts_by_label.get(label, 0) + 1
+                        result = {**raw, 'detections': dets, 'count_by_label': counts_by_label}
+                        result.update(model_id=response.model_id, model_version=response.model_version,
+                                      model_sha256=response.model_sha256, latency_ms=response.latency_ms)
+                        last_counts[key] = counts_by_label
+                        record = dict(camera_id=key, frame_id=counts[key], pts=pts, **timing,
+                                      w=image.shape[1], h=image.shape[0], **result)
+                        output.add(record)
+                        channels[key].publish(dict(t='det', **record))
+                        evidence.write_live(key, image, result)
+                        evidence.observe(key, image, result, counts[key])
+                        processed_counts[key] += 1
+                        status['processed'] += 1
+                        status['positive'] += bool(dets)
+                        if dets:
+                            hits.append((key, dets))
+                    for key, dets in hits:
+                        evidence.record_hit(key, dets, gate_reading, now=time.monotonic())
+        try:
+            created = evidence.flush_expired(time.monotonic())
+            if created:
+                status['lastEvents'] = created
+        except Exception as error:  # noqa: BLE001 - 存图失败不能中断检测
+            logger.warning('成组保存失败：%s', error)
         return consumed_any
 
     try:
@@ -621,7 +630,11 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                 main_readers[key] = RtspStreamReader(urls[key][0], None, stop_event=stop,
                     recorder=recorders[key].channels[key], timeout_us=timeout_us)
                 readers[f'{key}/main'] = main_readers[key]
-            sub_readers[key] = RtspStreamReader(urls[key][1], channels[key], stop_event=stop,
+                decode_url = urls[key][1]
+            else:
+                # frames 模式：主码流解码取帧（不录像、不开子码流）
+                decode_url = urls[key][0]
+            sub_readers[key] = RtspStreamReader(decode_url, channels[key], stop_event=stop,
                 slot=slots.get(key), timeout_us=timeout_us,
                 decode_threads=settings['decode_threads'], timeline=timeline)
             if key in slots:
@@ -705,8 +718,8 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                 if status['state'] in {'starting', 'running'}:
                     status['state'] = 'running' if all(key in ready_cameras for key in active) else 'starting'
 
-            if paired_mode:
-                consumed = run_paired_tick(now, batch_size)
+            if cage_mode:
+                consumed = run_cage_tick(now, len(cameras))
             else:
                 consumed = False
                 # ---------- 攒一批到期相机的最新帧，一次模型调用 ---------- #
@@ -743,6 +756,7 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                     batch.append((key, image, timing, pts))
 
                 if batch:
+                    evidence_items: list[tuple[str, Any, Mapping[str, Any], int]] = []
                     detecting = pipeline in {'inference', 'frames'}
                     requests = [InferenceRequest(capability=capability,
                                                  asset_id=f'{key}-{counts[key]}', task_run_id=task_run_id,
@@ -779,9 +793,20 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                         channels[key].publish(dict(t='det', **record))
                         if evidence is not None:
                             evidence.write_live(key, image, result)
-                            evidence.consider(key, image, result, counts[key])
+                            if hasattr(evidence, 'observe'):
+                                evidence.observe(key, image, result, counts[key])
+                                evidence_items.append((key, image, result, counts[key]))
+                            else:
+                                evidence.consider(key, image, result, counts[key])
                         status['processed'] += 1
                         status['positive'] += bool(result.get('detections'))
+                    if evidence is not None and hasattr(evidence, 'process') and evidence_items:
+                        try:
+                            created = evidence.process(evidence_items)
+                            if created:
+                                status['lastEvents'] = created
+                        except Exception as error:  # noqa: BLE001 - 存图失败不能中断检测
+                            logger.warning('成组保存失败：%s', error)
 
             if time.monotonic() - last_status >= .5:
                 # camera_errors 只放真实故障（拒绝连接/鉴权失败/路径不存在/断流），

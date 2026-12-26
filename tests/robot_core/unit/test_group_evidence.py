@@ -106,20 +106,3 @@ class GroupEvidenceWriterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class SplitPairedDetectionsTest(unittest.TestCase):
-    def test_split_by_center_and_shift_right_half(self):
-        from app.robot_core.processes.inspection_engine import split_paired_detections
-
-        dets = [
-            {"label": "dead_top", "confidence": 0.9, "bbox_xyxy": [100, 10, 200, 100]},
-            {"label": "dead_bottom", "confidence": 0.8, "bbox_xyxy": [1400, 20, 1600, 120]},
-        ]
-        left, right = split_paired_detections(dets, 1280, 1280, 720)
-        self.assertEqual(len(left), 1)
-        self.assertEqual(left[0]["label"], "dead_top")
-        self.assertEqual(left[0]["bbox_xyxy"], [100.0, 10.0, 200.0, 100.0])
-        self.assertEqual(len(right), 1)
-        self.assertEqual(right[0]["label"], "dead_bottom")
-        self.assertEqual(right[0]["bbox_xyxy"], [120.0, 20.0, 320.0, 120.0])
