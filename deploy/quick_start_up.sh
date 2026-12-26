@@ -361,7 +361,7 @@ start_backend() {
     pids="$(port_pids)"
     die "端口 $BACKEND_PORT 已被占用${pids:+（pid=$pids）}，拒绝重复启动；查占用者: sudo ss -ltnp 'sport = :$BACKEND_PORT'"
   fi
-  nohup .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port "$BACKEND_PORT" \
+  nohup .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port "$BACKEND_PORT" --no-access-log \
     >> "$LOG_DIR/backend.log" 2>&1 9>&- &
   printf '%s' "$!" > "$RUN_DIR/backend.pid"
   assert_alive backend

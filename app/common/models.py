@@ -95,6 +95,24 @@ def model_profile(settings: Mapping[str, Any]) -> dict[str, Any] | None:
             return None
         return parsed if parsed > 0 else None
 
+    gate_window = None
+    raw_window = raw.get("gate_window")
+    if isinstance(raw_window, Mapping):
+        gate_window = {
+            "frames": raw_window.get("frames", 10),
+            "before": raw_window.get("before", 4),
+            "after": raw_window.get("after", 5),
+            "stride": raw_window.get("stride", 1),
+            "maxWaitMs": raw_window.get("max_wait_ms", 600),
+            "releaseSeconds": raw_window.get("release_seconds", 0.8),
+            "syncToleranceMs": raw_window.get("sync_tolerance_ms", 60),
+            "minAgree": raw_window.get("min_agree", 2),
+        }
+    ring_raw = raw.get("ring_frames")
+    ring_frames = None
+    if isinstance(ring_raw, (int, float)) and not isinstance(ring_raw, bool) and ring_raw > 0:
+        ring_frames = int(ring_raw)
+
     return {
         "inference": inference if inference in {"single", "paired"} else "single",
         "saveStrategy": strategy if strategy in {"change", "group"} else "change",
@@ -108,6 +126,9 @@ def model_profile(settings: Mapping[str, Any]) -> dict[str, Any] | None:
         "captureFps": _optional_float("capture_fps"),
         "mergeGapSeconds": _optional_float("merge_gap_seconds"),
         "cagePeriodSeconds": _optional_float("cage_period_seconds"),
+        "gateFps": _optional_float("gate_fps"),
+        "gateWindow": gate_window,
+        "ringFrames": ring_frames,
     }
 
 

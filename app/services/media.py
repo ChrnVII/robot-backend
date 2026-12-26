@@ -40,7 +40,7 @@ THERMAL_DEVICE_ID = "thermal"
 _WINDOWS_FILE_URI = re.compile(r"^/([A-Za-z]:[/\\].*)$")
 
 _COLUMNS = ("asset_id, robot_id, task_run_id, waypoint_id, device_id, media_type, uri, "
-            "sha256, size_bytes, mime_type, quality_state, captured_at")
+            "sha256, size_bytes, mime_type, quality_state, captured_at, metadata")
 
 
 class MediaService:

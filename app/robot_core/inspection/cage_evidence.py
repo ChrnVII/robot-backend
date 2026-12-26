@@ -51,11 +51,11 @@ class _Snapshot:
 
 @dataclass
 class _Candidate:
-    key: tuple[str, int]
+    key: tuple
     trigger: str
     layer: str
     cage: int
-    reading: dict[str, Any]
+    reading: dict[str, Any] | None
     detections: list[dict[str, Any]]
     best_score: float
     trigger_snapshot: _Snapshot
@@ -64,6 +64,17 @@ class _Candidate:
     first_hit: float
     last_hit: float
     hits: int
+    cage_source: str = "ocr_centered"
+    method: str = "单帧识别"
+    votes: dict[str, Any] | None = None
+    selected_score: float = 0.0
+    frames: int = 1
+    first: float | None = None
+    last: float | None = None
+    window: dict[str, Any] | None = None
+    chassis: dict[str, Any] | None = None
+    cage_id: str | None = None
+    chassis_stop: dict[str, Any] | None = None
 
 
 class CageEvidenceWriter:
@@ -113,6 +124,7 @@ class CageEvidenceWriter:
         self._event_seq = 0
         self._live_at: dict[str, float] = {}
         self.layers_seen: set[str] = set()
+        self._stop_paths: dict[str, Path] = {}
 
     # ------------------------------ 预览 ------------------------------ #
 
@@ -132,6 +144,14 @@ class CageEvidenceWriter:
         except OSError as error:
             logger.debug("写入实时帧失败 %s: %s", camera_id, error)
 
+    @staticmethod
+    def snapshot(image, frame_id: int, at: float,
+                 result: Mapping[str, Any] | None = None,
+                 detections: Sequence[Mapping[str, Any]] | None = None) -> _Snapshot:
+        """构造显式取证快照（十帧窗口在收窗时用环帧组装，不依赖最近的 observe）。"""
+        return _Snapshot(image=image, frame_id=int(frame_id), at=float(at),
+                         result=dict(result or {}), detections=[dict(item) for item in (detections or ())])
+
     # ------------------------------ 快照与命中 ------------------------------ #
 
     def observe(self, camera_id: str, image, result: Mapping[str, Any] | None, frame_id: int,
@@ -148,52 +168,94 @@ class CageEvidenceWriter:
             )
 
     def record_hit(self, trigger: str, detections: Sequence[Mapping[str, Any]],
-                   cage_reading: Mapping[str, Any], now: float | None = None) -> None:
-        """某个下视角相机在当前笼号居中经过中检出了死鸡。
+                   cage_reading: Mapping[str, Any] | None, now: float | None = None, *,
+                   snapshots: Mapping[str, _Snapshot] | None = None,
+                   cage_source: str | None = None, method: str | None = None,
+                   votes: Mapping[str, Any] | None = None,
+                   selected_score: float | None = None,
+                   window: Mapping[str, Any] | None = None,
+                   frame_at: float | None = None,
+                   chassis: Mapping[str, Any] | None = None,
+                   cage_id: str | None = None,
+                   chassis_stop: Mapping[str, Any] | None = None) -> bool:
+        """某个下视角相机在窗口内命中了疑似目标。
 
-        ``cage_reading`` 需含 ``number`` / ``centerX`` / ``score``。
+        ``cage_reading`` 可为 None（多帧读数冲突 → 待核实，cage_source='unverified'）；
+        ``snapshots`` 显式给出每组相机在该窗口内的取证帧（不传则沿用最近 observe）。
         """
         trigger = str(trigger)
         detections = [dict(item) for item in detections]
         if not detections:
-            return
+            return False
         moment = self._clock() if now is None else float(now)
-        number = int(cage_reading.get("number") or 0)
+        reading_obj = dict(cage_reading) if cage_reading else None
+        number = int((reading_obj or {}).get("number") or 0)
         if number <= 0:
-            return
+            reading_obj, number = None, 0
+        source = str(cage_source or ("ocr_centered" if reading_obj else "unverified"))
+        method_name = str(method or ("单帧识别" if reading_obj else "待核实"))
         layer = layer_of(trigger)
-        key = (layer, number)
+        key: tuple = (layer, number if number > 0 else "unverified")
         best_score = max(float(item.get("confidence") or 0) for item in detections)
+        stamp = time.time() if frame_at is None else float(frame_at)
         with self._lock:
-            trigger_snapshot = self._latest.get(trigger)
-            if trigger_snapshot is None:
-                return
+            if snapshots is not None:
+                trigger_snapshot = snapshots.get(trigger)
+                if trigger_snapshot is None:
+                    return False
+                lookup = dict(snapshots)
+            else:
+                trigger_snapshot = self._latest.get(trigger)
+                if trigger_snapshot is None:
+                    return False
+                lookup = self._latest
             saved_cameras = self.group_rules.get(trigger) or [trigger]
-            snapshots = {cam: snapshot for cam in saved_cameras
-                         if (snapshot := self._latest.get(cam)) is not None}
-            reading = {
-                "number": number,
-                "centerX": round(float(cage_reading.get("centerX") or 0), 4),
-                "score": round(float(cage_reading.get("score") or 0), 4),
-            }
+            snaps = {cam: snapshot for cam in saved_cameras
+                     if (snapshot := lookup.get(cam)) is not None}
+            reading = None
+            if reading_obj is not None:
+                center = reading_obj.get("centerX", reading_obj.get("center_x", 0))
+                reading = {
+                    "number": number,
+                    "centerX": round(float(center or 0), 4),
+                    "score": round(float(reading_obj.get("score") or 0), 4),
+                }
             current = self._active.get(key)
             if current is not None and moment - current.last_hit <= self.merge_gap_seconds:
                 current.last_hit = moment
-                current.hits += 1
+                current.hits += len(detections)
+                current.frames += 1
+                current.last = stamp
                 if best_score > current.best_score:
                     current.best_score = best_score
+                    current.selected_score = best_score if selected_score is None else float(selected_score)
                     current.detections = detections
                     current.trigger_snapshot = trigger_snapshot
-                    current.snapshots = snapshots
+                    current.snapshots = snaps
                     current.reading = reading
-                    current.frame_time = time.time()
-                return
+                    current.frame_time = stamp
+                    current.cage_source = source
+                    current.method = method_name
+                    current.votes = dict(votes or {})
+                    current.window = dict(window or {})
+                    if chassis is not None:
+                        current.chassis = dict(chassis)
+                    if cage_id:
+                        current.cage_id = cage_id
+                return False
             self._active[key] = _Candidate(
                 key=key, trigger=trigger, layer=layer, cage=number, reading=reading,
                 detections=detections, best_score=best_score,
-                trigger_snapshot=trigger_snapshot, snapshots=snapshots,
-                frame_time=time.time(), first_hit=moment, last_hit=moment, hits=1,
+                trigger_snapshot=trigger_snapshot, snapshots=snaps,
+                frame_time=stamp, first_hit=moment, last_hit=moment,
+                hits=len(detections), cage_source=source, method=method_name,
+                votes=dict(votes or {}), selected_score=float(selected_score if selected_score is not None else best_score),
+                frames=1, first=stamp, last=stamp, window=dict(window or {}),
+                chassis=dict(chassis) if chassis is not None else None,
+                cage_id=cage_id,
+                chassis_stop=dict(chassis_stop) if chassis_stop is not None else None,
             )
+            return True
 
     def flush_expired(self, now: float | None = None) -> list[str]:
         moment = self._clock() if now is None else float(now)
@@ -209,7 +271,7 @@ class CageEvidenceWriter:
     def flush_all(self) -> list[str]:
         with self._lock:
             created: list[str] = []
-            for key in sorted(self._active):
+            for key in sorted(self._active, key=lambda item: (str(item[0]), str(item[1]))):
                 created.extend(self._save(self._active.pop(key)))
             return created
 
@@ -334,6 +396,19 @@ class CageEvidenceWriter:
                     self._register(camera_id, temporary / filename, payload, snapshot, event_id,
                                    result, detections)
 
+            reading = candidate.reading or {}
+            has_cage = candidate.cage > 0 and candidate.reading is not None
+            boxes = []
+            for item in candidate.detections:
+                bbox = [round(float(v), 2) for v in (item.get("bbox_xyxy") or [])][:4]
+                if len(bbox) != 4:
+                    continue
+                boxes.append({
+                    "label": str(item.get("label") or ""),
+                    "score": round(float(item.get("confidence") or 0), 4),
+                    "xyxy": bbox,
+                    "centerX": round(float(item.get("center_x") or ((bbox[0] + bbox[2]) / 2.0)), 4),
+                })
             event_payload = {
                 "eventId": event_id,
                 "time": moment.isoformat(timespec="seconds"),
@@ -345,12 +420,28 @@ class CageEvidenceWriter:
                 "images": saved_images,
                 "detections": {trigger: candidate.detections},
                 "frameIds": frame_ids,
-                "cageNumber": candidate.cage,
-                "cageNumberSource": "ocr_centered",
-                "cageCenterX": candidate.reading.get("centerX"),
-                "cageScore": candidate.reading.get("score"),
+                "cageNumber": candidate.cage if has_cage else None,
+                "cageNumberSource": candidate.cage_source,
+                "method": candidate.method,
+                "cageId": candidate.cage_id,
+                "anomalyType": "疑似死鸡",
+                "chassis": candidate.chassis,
+                "chassisStop": candidate.chassis_stop,
+                "cageCenterX": reading.get("centerX"),
+                "cageScore": reading.get("score"),
+                "selectedScore": round(float(candidate.selected_score or candidate.best_score), 4),
+                "maxScore": round(float(candidate.best_score), 4),
+                "hits": int(candidate.hits),
+                "frames": int(candidate.frames),
+                "first": datetime.fromtimestamp(candidate.first, TZ).isoformat(timespec="seconds")
+                         if candidate.first else moment.isoformat(timespec="seconds"),
+                "last": datetime.fromtimestamp(candidate.last, TZ).isoformat(timespec="seconds")
+                        if candidate.last else moment.isoformat(timespec="seconds"),
+                "boxes": boxes,
+                "cageVotes": candidate.votes or {},
+                "window": candidate.window or {},
                 "views": self._views(trigger, saved_cameras),
-                "mergedHits": candidate.hits,
+                "mergedHits": candidate.frames,
                 "taskRunId": self.task_run_id,
                 "capability": self.capability,
             }
@@ -363,8 +454,26 @@ class CageEvidenceWriter:
 
         self._events_saved += 1
         self.layers_seen.add(candidate.layer)
+        if candidate.chassis_stop and candidate.chassis_stop.get("eventId"):
+            self._stop_paths[str(candidate.chassis_stop["eventId"])] = final / "event.json"
         self._append_index(event_payload)
         return [event_id]
+
+    def note_stop_result(self, stop_event_id: str, result: Mapping[str, Any]) -> None:
+        """停车事件回执（异步线程回调）：写入活跃候选与已落盘的 event.json。"""
+        path = None
+        with self._lock:
+            for candidate in self._active.values():
+                if candidate.chassis_stop and candidate.chassis_stop.get("eventId") == stop_event_id:
+                    candidate.chassis_stop = {**(candidate.chassis_stop or {}), **dict(result)}
+            path = self._stop_paths.pop(str(stop_event_id), None)
+        if path is not None and Path(path).is_file():
+            try:
+                payload = json.loads(Path(path).read_text(encoding="utf-8"))
+                payload["chassisStop"] = {**(payload.get("chassisStop") or {}), **dict(result)}
+                _write_atomic(Path(path), json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+            except Exception as error:  # noqa: BLE001
+                logger.debug("更新 chassisStop 失败：%s", error)
 
     def _append_index(self, event_payload: Mapping[str, Any]) -> None:
         path = event_index_path(self.root)
@@ -386,6 +495,7 @@ class CageEvidenceWriter:
             "images": event_payload["images"],
             "cageNumber": event_payload.get("cageNumber"),
             "layerLabel": event_payload.get("layerLabel"),
+            "method": event_payload.get("method"),
         })
         _write_atomic(path, json.dumps(current, ensure_ascii=False, indent=2).encode("utf-8"))
 

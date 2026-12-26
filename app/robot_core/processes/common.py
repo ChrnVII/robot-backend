@@ -17,11 +17,23 @@ def parser(service: str) -> argparse.ArgumentParser:
     return result
 
 
+class _ControlSafeFormatter(logging.Formatter):
+    """日志清洗：剔除 NUL 等控制字符（旧 traceback 里混入的 \\x00 会让 grep 把日志当二进制吞掉）。"""
+
+    _CONTROL = {code: ord(" ") for code in range(32) if code not in (9, 10, 13)}
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        return text.translate(self._CONTROL).replace("\x00", " ")
+
+
 def configure_logging(config: PlatformConfig, service: str) -> None:
-    logging.basicConfig(
-        level=getattr(logging, str(config.values["runtime"]["log_level"]).upper()),
-        format=f"%(asctime)s %(levelname)s {service} %(message)s",
-    )
+    root = logging.getLogger()
+    level = getattr(logging, str(config.values["runtime"]["log_level"]).upper())
+    handler = logging.StreamHandler()
+    handler.setFormatter(_ControlSafeFormatter(f"%(asctime)s %(levelname)s {service} %(message)s"))
+    root.handlers = [handler]
+    root.setLevel(level)
 
 
 def check_output(service: str, config: PlatformConfig, extra: dict) -> None:

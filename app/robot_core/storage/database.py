@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 # Compatibility version for diagnostics; Alembic is the sole migration owner.
 # 与 schema_revisions 的序号对齐：0003_mission_session=9、0004_alert_type=10。
 # 仅用于 migrate/seed 的输出，不参与校验（校验看 app.migrations.HEAD_REVISION）。
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 #: PostgreSQL NOTIFY 通道（定义在共享契约核，后端 WS 事件监听订阅同一名称）。
 EVENTS_CHANNEL = Channels.EVENTS
@@ -255,11 +255,18 @@ class PlatformStore:
         return values
 
     def register_asset(self, asset: Mapping[str, Any]) -> None:
-        columns = ("asset_id", "robot_id", "task_run_id", "waypoint_id", "device_id", "media_type", "uri", "sha256", "size_bytes", "mime_type", "quality_state", "captured_at", "created_at", "cage_id")
+        columns = ("asset_id", "robot_id", "task_run_id", "waypoint_id", "device_id", "media_type", "uri",
+                   "sha256", "size_bytes", "mime_type", "quality_state", "captured_at", "created_at",
+                   "cage_id", "metadata")
+        placeholders = ", ".join("CAST(? AS jsonb)" if key == "metadata" else "?" for key in columns)
         with self.connect() as connection:
             connection.execute(
-                f"INSERT INTO media_assets({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
-                tuple(asset.get(key) if key == "cage_id" else asset[key] for key in columns),
+                f"INSERT INTO media_assets({','.join(columns)}) VALUES ({placeholders})",
+                tuple(
+                    (self._json(asset["metadata"]) if asset.get("metadata") else None) if key == "metadata"
+                    else (asset.get(key) if key == "cage_id" else asset[key])
+                    for key in columns
+                ),
             )
 
     def persist_inference_result(self, *, original_asset: Mapping[str, Any], result_asset: Optional[Mapping[str, Any]],
@@ -275,9 +282,13 @@ class PlatformStore:
                 return {"request_id": request_id, "run_id": str(existing["run_id"]), "duplicate": True, "detection_count": int(count)}
             assets = [original_asset] + ([result_asset] if result_asset else [])
             for asset in assets:
-                columns = ("asset_id", "robot_id", "task_run_id", "waypoint_id", "device_id", "media_type", "uri", "sha256", "size_bytes", "mime_type", "quality_state", "captured_at", "created_at", "cage_id")
-                connection.execute(f"INSERT INTO media_assets({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
-                    tuple(asset.get(key) if key == "cage_id" else asset[key] for key in columns))
+                columns = ("asset_id", "robot_id", "task_run_id", "waypoint_id", "device_id", "media_type", "uri", "sha256", "size_bytes", "mime_type", "quality_state", "captured_at", "created_at", "cage_id", "metadata")
+                placeholders = ", ".join("CAST(? AS jsonb)" if key == "metadata" else "?" for key in columns)
+                connection.execute(f"INSERT INTO media_assets({','.join(columns)}) VALUES ({placeholders})",
+                    tuple(
+                        (self._json(asset["metadata"]) if asset.get("metadata") else None) if key == "metadata"
+                        else (asset.get(key) if key == "cage_id" else asset[key])
+                        for key in columns))
             run_id = new_id("infer")
             result = dict(inference.get("result", {}))
             connection.execute("""INSERT INTO inference_runs

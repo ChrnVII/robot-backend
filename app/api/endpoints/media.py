@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -42,6 +43,15 @@ async def capture_media(
     body: MediaCaptureRequest,
     media: MediaService = Depends(get_media_service),
 ) -> dict:
+    # 拍照绑定鸡排号：调用传感器采集前读一次底盘 9101 timed-turn-test（失败不阻塞拍照）。
+    if body.mediaType == "image":
+        from app.gateways.chassis import ChassisClient
+
+        parameters = dict(body.parameters or {})
+        if "metadata" not in parameters:
+            row = await asyncio.to_thread(ChassisClient().read_row_sample)
+            parameters["metadata"] = {"chassis": row}
+            body = body.model_copy(update={"parameters": parameters})
     return ok(await media.capture(body), trace_of(request))
 
 

@@ -39,11 +39,13 @@ class SensorService:
             # 预览轮询：只要字节，不进媒体库、不留历史文件。
             return self.media.save_preview(content, device_id=request.device_id,
                                            media_type=request.media_type, extension=extension, mime_type=mime)
+        metadata = request.parameters.get("metadata") if isinstance(request.parameters, dict) else None
         asset = self.media.save(
             io.BytesIO(content), task_run_id=request.task_run_id,
             waypoint_id=request.waypoint_id, device_id=request.device_id,
             media_type=request.media_type, extension=extension, mime_type=mime,
             quality_state=quality_state,
+            metadata=metadata if isinstance(metadata, dict) else None,
         )
         if quality_state != "valid":
             logger.warning("capture quality %s: asset=%s device=%s metrics=%s",

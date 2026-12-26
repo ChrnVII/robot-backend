@@ -166,7 +166,7 @@ models:
     cpu_threads: 4
     imgsz: 640
     conf: 0.70
-    iou: 0.7
+    iou: 0.50
     format: pt
     labels: {0: dead-bottom}
     profile:
@@ -188,6 +188,31 @@ models:
       capture_fps: 2
       cage_period_seconds: 4.6
       merge_gap_seconds: 7.36
+      gate_fps: 4
+      gate_window:
+        frames: 10
+        before: 4
+        after: 5
+        stride: 1
+        max_wait_ms: 600
+        release_seconds: 0.8
+        sync_tolerance_ms: 60
+        min_agree: 2
+      ring_frames: 12
+chassis:
+  enabled: true
+  base_url: ${CHASSIS_API_URL:-http://127.0.0.1:9101}
+  request_timeout_seconds: 1.5
+  poll_interval_seconds: 1.0
+  row_tolerance_seconds: 2.0
+  vision_events:
+    enabled: true
+    capabilities: [dead_chicken_bottom]
+    event_type: suspected_dead_chicken
+    retry_backoff_seconds: [0.5, 1, 2, 4]
+    max_attempts: 5
+    require_row: true
+    require_cage: true
 legacy_compat:
   enabled: true
   config: ../config.json

@@ -20,7 +20,8 @@ class MediaStore:
         self.robot_id = robot_id
 
     def save(self, source: BinaryIO, *, task_run_id: str, waypoint_id: str, device_id: str,
-             media_type: str, extension: str, mime_type: str, quality_state: str = "valid", cage_id: Optional[str] = None) -> Dict[str, Any]:
+             media_type: str, extension: str, mime_type: str, quality_state: str = "valid",
+             cage_id: Optional[str] = None, metadata: Optional[dict] = None) -> Dict[str, Any]:
         asset_id = new_id("asset")
         directory = self.root / media_type
         directory.mkdir(parents=True, exist_ok=True)
@@ -46,7 +47,8 @@ class MediaStore:
                 "asset_id": asset_id, "robot_id": self.robot_id, "task_run_id": task_run_id,
                 "waypoint_id": waypoint_id, "device_id": device_id, "media_type": media_type,
                 "uri": final.resolve().as_uri(), "sha256": digest.hexdigest(), "size_bytes": size,
-                "mime_type": mime_type, "quality_state": quality_state, "cage_id": cage_id, "captured_at": now, "created_at": now,
+                "mime_type": mime_type, "quality_state": quality_state, "cage_id": cage_id,
+                "metadata": metadata, "captured_at": now, "created_at": now,
             }
             if self.store is not None:
                 self.store.register_asset(asset)

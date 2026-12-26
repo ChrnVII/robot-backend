@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import FileResponse
 
 from app.api.deps import get_inspection_service
@@ -176,8 +178,10 @@ async def inspection_frame(
     target = directory / camera_id / ".live" / "latest.jpg"
     if not target.is_file():
         raise AppError("该路暂无实时帧（任务未开始或已结束）", code="FRAME_NOT_FOUND", status_code=404)
-    return FileResponse(
-        target,
+    # 整块读入再发：帧文件被 worker 原子替换，FileResponse 的 stat→read 跨过替换瞬间
+    # 会给出半张/长度不符的 JPEG（浏览器显示裂图）。与 /cam/stream 同款处理。
+    return Response(
+        content=target.read_bytes(),
         media_type="image/jpeg",
         headers={"Cache-Control": "no-store, max-age=0"},
     )
@@ -213,16 +217,37 @@ async def inspection_results(
     return ok(await inspection.detections(task_run_id, offset, limit, cameraId), trace_of(request))
 
 
+#: 任务目录进程级缓存：帧接口每次请求都走 inspection.status IPC 太浪费（8 路×0.83/s）。
+#: 任务目录在任务生命周期内不变，缓存 60s 足够；失效（目录被删）就重新解析。
+_TASK_DIR_CACHE: dict[str, tuple["Path", float]] = {}
+_TASK_DIR_CACHE_TTL = 60.0
+_TASK_DIR_CACHE_LIMIT = 64
+_TASK_DIR_LOCK = threading.Lock()
+
+
+def _remember_task_dir(task_run_id: str, directory) -> None:
+    with _TASK_DIR_LOCK:
+        if len(_TASK_DIR_CACHE) >= _TASK_DIR_CACHE_LIMIT:
+            oldest = min(_TASK_DIR_CACHE, key=lambda key: _TASK_DIR_CACHE[key][1])
+            _TASK_DIR_CACHE.pop(oldest, None)
+        _TASK_DIR_CACHE[task_run_id] = (directory, time.monotonic())
+
+
 async def _task_directory(inspection, task_run_id):
     from pathlib import Path
     from app.common.exceptions import AppError
     ensure_id(task_run_id)
+    root = Path(__file__).resolve().parents[3] / 'data' / 'cams'
+    with _TASK_DIR_LOCK:
+        cached = _TASK_DIR_CACHE.get(task_run_id)
+    if cached is not None and time.monotonic() - cached[1] < _TASK_DIR_CACHE_TTL and cached[0].is_dir():
+        return cached[0]
     status = await inspection.status(task_run_id)
     value = status.get('outputDir')
-    root = Path(__file__).resolve().parents[3] / 'data' / 'cams'
     directory = Path(value).resolve() if value else None
     if directory is None or directory == root.resolve() or not directory.is_relative_to(root.resolve()) or not directory.is_dir():
         raise AppError('任务文件夹不存在', code='NOT_FOUND', status_code=404)
+    _remember_task_dir(task_run_id, directory)
     return directory
 
 

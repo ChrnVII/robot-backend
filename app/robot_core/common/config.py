@@ -80,7 +80,7 @@ def load_config(path: Optional[str] = None) -> PlatformConfig:
     source = Path(path or os.environ.get("ROBOT_PLATFORM_CONFIG", root / "configs" / "base.yaml")).resolve()
     value = load_platform_values(source)
     missing = REQUIRED_SECTIONS - set(value)
-    unknown = set(value) - (REQUIRED_SECTIONS | {"schema_version", "devices", "inspection"})
+    unknown = set(value) - (REQUIRED_SECTIONS | {"schema_version", "devices", "inspection", "chassis"})
     if missing or unknown:
         raise ConfigurationError(f"configuration sections invalid: missing={sorted(missing)}, unknown={sorted(unknown)}")
     if value.get("schema_version") != 1:

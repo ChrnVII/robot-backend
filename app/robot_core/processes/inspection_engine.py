@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 import logging
 import math
+import os
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote
@@ -17,7 +19,8 @@ from app.robot_core.inference import (InferenceRuntime, build_configured_adapter
                                        capability_profile, configured_model_settings,
                                        default_capability)
 from app.robot_core.inspection.frames import FrameEvidenceWriter, frame_settings
-from app.robot_core.inspection.cage_evidence import CageEvidenceWriter
+from app.robot_core.inspection.cage_evidence import CageEvidenceWriter, layer_of
+from app.robot_core.chassis import ChassisBridge
 from app.robot_core.inspection.cage_sync import is_centered as cage_is_centered, recognize_number as recognize_cage_number
 from app.robot_core.inspection.group_evidence import GroupEvidenceWriter, group_settings
 from app.robot_core.inspection.manifest import update_task_manifest, write_task_manifest
@@ -72,8 +75,8 @@ def _camera_config(
 
 
 class InspectionFrameSlot(FrameSlot):
-    def __init__(self, channel, timeline):
-        super().__init__()
+    def __init__(self, channel, timeline, ring_capacity: int = 0):
+        super().__init__(ring_capacity=ring_capacity)
         self.channel = channel
         self.timeline = timeline
         self.reader = None
@@ -96,6 +99,38 @@ class FrameTimingChannel:
     def arrival_timestamp(self, arrived_at, max_age=1.0):
         return dict(video_pts=None, session=None, track_index=None,
                     video_time_basis='host_arrival_estimate')
+
+
+def gate_window_settings(model_profile):
+    """解析并校验“居中触发十帧窗口”配置；没有配置返回 None（走旧 run_cage_tick）。"""
+    raw = (model_profile or {}).get('gateWindow')
+    if not raw:
+        return None
+    try:
+        frames = int(raw.get('frames', 10))
+        before = int(raw.get('before', 4))
+        after = int(raw.get('after', 5))
+        stride = int(raw.get('stride', 1))
+        max_wait_ms = float(raw.get('maxWaitMs', 600))
+        release_seconds = float(raw.get('releaseSeconds', 0.8))
+        sync_tolerance_ms = float(raw.get('syncToleranceMs', 60))
+        min_agree = int(raw.get('minAgree', 2))
+        gate_fps = float(model_profile.get('gateFps') or 4)
+        ring_raw = model_profile.get('ringFrames')
+        ring_frames = int(ring_raw) if ring_raw else frames + 2
+    except (TypeError, ValueError) as error:
+        raise ValueError(f'gate_window 配置非法：{error}') from None
+    if frames < 1 or before < 0 or after < 0 or stride < 1 or before + 1 + after != frames:
+        raise ValueError('gate_window 配置非法：before + 1 + after 必须等于 frames，且 stride ≥ 1')
+    if gate_fps <= 0 or release_seconds <= 0 or max_wait_ms < 100 or min_agree < 1:
+        raise ValueError('gate_window 配置非法：gate_fps/release_seconds/max_wait_ms/min_agree 取值非法')
+    if not 10 <= sync_tolerance_ms <= 1000:
+        raise ValueError('gate_window 配置非法：sync_tolerance_ms 应在 10~1000ms')
+    if ring_frames < frames + 2:
+        raise ValueError(f'gate_window 配置非法：ring_frames 必须 ≥ frames + 2（{frames + 2}）')
+    return dict(frames=frames, before=before, after=after, stride=stride, max_wait_ms=max_wait_ms,
+                release_seconds=release_seconds, sync_tolerance_ms=sync_tolerance_ms,
+                min_agree=min_agree, gate_fps=gate_fps, ring_frames=ring_frames)
 
 
 def camera_url(values, *, detection=False):
@@ -354,12 +389,19 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     evidence = None
     # 单元测试的配置可能没有 robot 段；入库只用于 media_assets.robot_id，缺了不该让任务起不来。
     robot_id = str((config.values.get('robot') or {}).get('robot_id') or '')
+    chassis_values = config.values.get('chassis') if isinstance(config.values.get('chassis'), Mapping) else {}
+    chassis_enabled = bool(chassis_values.get('enabled', False))
+    chassis_vision = chassis_values.get('vision_events') if isinstance(chassis_values.get('vision_events'), Mapping) else {}
+    chassis_base_url = str(chassis_values.get('base_url') or os.environ.get('CHASSIS_API_URL') or 'http://127.0.0.1:9101')
     detect_cameras = list(cameras)
     cage_gate = (model_profile or {}).get('cageGate') or {}
     cage_camera = str(cage_gate.get('camera') or 'cam05')
     cage_range = tuple(cage_gate.get('centerRange') or (0.38, 0.62))
     cage_min_score = float(cage_gate.get('minScore') or 0.70)
     target_range = tuple((model_profile or {}).get('targetCenterRange') or (0.38, 0.62))
+    # 居中触发的“十帧窗口”（v6）：配置存在就走窗口路径；无配置保留旧 run_cage_tick 路径。
+    window_cfg = gate_window_settings(model_profile) if cage_mode else None
+    ring_capacity = int(window_cfg['ring_frames']) if window_cfg else 0
     if cage_mode:
         targets = {str(item) for item in (model_profile.get('detectCameras') or [])}
         detect_cameras = [key for key in cameras if key in targets]
@@ -386,6 +428,16 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
             evidence = FrameEvidenceWriter(directory, list(cameras), frame_settings(config),
                                            task_run_id=task_run_id, robot_id=robot_id,
                                            capability=capability, persist=persist)
+    chassis_bridge = None
+    if cage_mode and window_cfg and chassis_enabled and evidence is not None:
+        chassis_bridge = ChassisBridge(
+            chassis_base_url,
+            poll_interval=float(chassis_values.get('poll_interval_seconds', 1.0)),
+            timeout=float(chassis_values.get('request_timeout_seconds', 1.5)),
+            row_tolerance=float(chassis_values.get('row_tolerance_seconds', 2.0)),
+            vision_config=chassis_vision,
+            on_stop_result=lambda event_id, result: evidence.note_stop_result(event_id, result))
+        chassis_bridge.start()
     #: 只录像的任务在 live_frames 时也要出帧图，但不需要存结果图/入库。
     live_writer = None
     if evidence is None and need_slots:
@@ -398,6 +450,19 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     next_detection = dict.fromkeys(cameras, 0.0)
     stale_frames = dict.fromkeys(cameras, 0)
     inference_failures = dict.fromkeys(cameras, 0)
+    # 十帧窗口/门控状态（仅 window_cfg 开启时使用）。
+    gate_state = {
+        'last_gate_at': -1e9, 'last_window_at': -1e9, 'state': 'idle',
+        'anchor_pts': 0, 'anchor_seq': 0, 'anchor_ts': 0.0, 'anchor_reading': None,
+        'centered': False, 'windows': 0, 'window_hits': 0,
+        'window_frames': dict.fromkeys(cameras, 0),
+        'windows_by_cam': dict.fromkeys(cameras, 0),
+        'window_hits_by_cam': dict.fromkeys(cameras, 0),
+    }
+    next_preview = dict.fromkeys(cameras, 0.0)
+    if window_cfg:
+        status['gate_window'] = dict(window_cfg)
+        status['gate'] = {'centered': False, 'windows': 0, 'windowHits': 0, 'lastWindowAt': None}
     stalled_since = {}
     # 单路故障隔离：disabled 里的相机只停自己的推理/录像，其余各照常跑。
     disabled: dict[str, str] = {}
@@ -436,6 +501,7 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
             'inferenceMode': 'single',
             'detectCameras': list(detect_cameras) if cage_mode else list(cameras),
             'cageGate': dict(cage_gate) if cage_mode else None,
+            'gateWindow': dict(window_cfg) if window_cfg else None,
             'captureFps': capture_fps,
             'cameraIds': list(cameras),
             'startedAt': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
@@ -464,8 +530,11 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
         """每路诊断指标（前端「每路指标」面板直接消费）。"""
         stats = {}
         images = evidence.stats['imagesByCamera'] if evidence is not None else {}
+        windowed = bool(window_cfg)
         for key in cameras:
             main, sub, slot = main_readers.get(key), sub_readers.get(key), slots.get(key)
+            overwritten = (slot.ring_overwritten if slot is not None and slot.ring_ready()
+                           else (slot.dropped if slot is not None else 0))
             stats[key] = dict(
                 main=main.stats() if main is not None else {},
                 sub=sub.stats() if sub is not None else {},
@@ -473,8 +542,11 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                 processed=processed_counts[key] if cage_mode else counts[key],
                 images=images.get(key, 0),
                 labels=last_counts.get(key, {}),
-                overwritten_frames=slot.dropped if slot is not None else 0,
+                overwritten_frames=overwritten,
                 stale_frames=stale_frames[key],
+                windows=gate_state['windows_by_cam'].get(key, 0) if windowed else 0,
+                window_frames=gate_state['window_frames'].get(key, 0) if windowed else 0,
+                window_hits=gate_state['window_hits_by_cam'].get(key, 0) if windowed else 0,
                 state=('down' if key in disabled else 'live' if key in ready_cameras else 'waiting'),
                 error=disabled.get(key, ''),
             )
@@ -599,6 +671,305 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
             logger.warning('成组保存失败：%s', error)
         return consumed_any
 
+    # ================= 居中触发“十帧窗口”（v6，window_cfg 存在时启用） ================= #
+
+    def _decode_ring_item(item):
+        (frame_obj, timing), pts, _src, seq = item
+        return frame_obj.to_ndarray(format='bgr24'), dict(timing or {}), int(pts), int(seq)
+
+    def _vote_window_cage(anchor_reading, cam05_frames, anchor_pts):
+        """窗口内多帧笼号投票 → (votes, (cage_reading|None, source, method))。"""
+        readings: list[dict[str, Any]] = []
+        if anchor_reading:
+            readings.append(dict(anchor_reading))
+        for image, _timing, pts, _seq in cam05_frames:
+            if int(pts) == int(anchor_pts):
+                continue
+            try:
+                reading = recognize_cage_number(image, min_score=cage_min_score)
+            except Exception as error:  # noqa: BLE001 - 单帧识别失败不影响其它帧
+                logger.debug('窗口内笼号识别失败：%s', error)
+                continue
+            if reading is not None and int(reading.number) > 0 and reading.score >= cage_min_score:
+                readings.append({'number': int(reading.number),
+                                 'centerX': round(float(reading.center_x), 4),
+                                 'score': round(float(reading.score), 4)})
+        counts = Counter(item['number'] for item in readings)
+        votes = {'counts': {str(key): value for key, value in counts.items()}, 'readings': readings}
+        if not counts:
+            return votes, (None, 'unverified', '待核实')
+        ranked = counts.most_common()
+        number, tally = ranked[0]
+        if tally >= int(window_cfg['min_agree']) and (len(ranked) == 1 or ranked[1][1] < tally):
+            chosen = [item for item in readings if item['number'] == number]
+            rep = min(chosen, key=lambda item: abs(float(item['centerX']) - 0.5))
+            reading = {'number': int(number), 'centerX': rep['centerX'],
+                       'score': max(float(item['score']) for item in chosen)}
+            return votes, (reading, 'multi_frame', '多帧识别')
+        if len(readings) == 1:
+            only = readings[0]
+            reading = {'number': int(only['number']), 'centerX': only['centerX'], 'score': only['score']}
+            return votes, (reading, 'ocr_centered', '单帧识别')
+        return votes, (None, 'unverified', '待核实')
+
+    def close_cage_window(now, timed_out=False):
+        """收窗：每路检测相机按锚点取 10 帧 → 分批推理 → 选最佳帧 → 投票 → record_hit。"""
+        before, after, stride = int(window_cfg['before']), int(window_cfg['after']), int(window_cfg['stride'])
+        anchor_pts = int(gate_state['anchor_pts'])
+        anchor_seq = int(gate_state['anchor_seq'])
+        anchor_reading = gate_state.get('anchor_reading')
+        frames_by_cam: dict[str, list[tuple[Any, dict, int, int]]] = {}
+        anchor_items: dict[str, tuple[Any, dict, int, int]] = {}
+        for key in detect_cameras:
+            if key in disabled or key not in ready_cameras:
+                continue
+            slot = slots.get(key)
+            if slot is None or not slot.ring_ready():
+                continue
+            if key == cage_camera:
+                wanted = slot.ring_window_by_seq(anchor_seq, before, after, stride)
+                items = [wanted[seq] for seq in sorted(wanted)]
+                anchor_item = wanted.get(anchor_seq)
+            else:
+                anchor_item, items = slot.ring_window_by_pts(
+                    anchor_pts, before, after, stride, tolerance_ms=int(window_cfg['sync_tolerance_ms']))
+            decoded = []
+            for item in items:
+                try:
+                    (frame_obj, timing), pts, _src, seq = item
+                    if timing.get('detection_session') != sub_readers[key].sessions:
+                        continue
+                    if (time.monotonic() - timeline.monotonic_at(int(pts))) > max(
+                            float(settings['max_frame_age_seconds']), 2.0):
+                        continue
+                    decoded.append((frame_obj.to_ndarray(format='bgr24'), dict(timing), int(pts), int(seq)))
+                except Exception as error:  # noqa: BLE001 - 单帧解码失败跳过
+                    logger.debug('窗口帧解码失败 %s：%s', key, error)
+            if decoded:
+                frames_by_cam[key] = decoded
+                gate_state['window_frames'][key] += len(decoded)
+                gate_state['windows_by_cam'][key] += 1
+                if anchor_item is not None:
+                    try:
+                        anchor_items[key] = _decode_ring_item(anchor_item)
+                    except Exception:  # noqa: BLE001
+                        pass
+        gate_state['state'] = 'idle'
+        gate_state['windows'] += 1
+        gate_state['anchor_reading'] = None
+        if not frames_by_cam:
+            return False
+        work = [(key, image, timing, pts, seq)
+                for key, frames in frames_by_cam.items() for image, timing, pts, seq in frames]
+        best: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(work), batch_size):
+            if stop_event is not None and stop_event.is_set():
+                break
+            chunk = work[start:start + batch_size]
+            requests = [InferenceRequest(capability=capability, asset_id=f'{key}-{seq}',
+                                         task_run_id=task_run_id, context={'image': image})
+                        for key, image, _timing, _pts, seq in chunk]
+            responses = _predict(runtime, requests, stop_event)
+            for (key, image, timing, pts, seq), response in zip(chunk, responses):
+                if response is None:
+                    continue
+                if response.status != 'ok':
+                    inference_failures[key] += 1
+                    if inference_failures[key] >= 3:
+                        disable_camera(key, f'推理失败：{response.status}')
+                    continue
+                inference_failures[key] = 0
+                processed_counts[key] += 1
+                status['processed'] += 1
+                raw = dict(response.result or {})
+                try:
+                    dets = filter_cage_detections(raw.get('detections'), image.shape[1])
+                except Exception:  # noqa: BLE001
+                    dets = []
+                counts_by_label: dict[str, int] = {}
+                for det in dets:
+                    label = str(det.get('label') or '')
+                    counts_by_label[label] = counts_by_label.get(label, 0) + 1
+                score = max((float(item.get('confidence') or 0) for item in dets), default=0.0)
+                rank = (score, -abs(pts - anchor_pts))
+                previous = best.get(key)
+                if dets and (previous is None or rank > previous['rank']):
+                    best[key] = dict(rank=rank, score=score, image=image, timing=timing, pts=pts, seq=seq,
+                                     dets=dets, raw=raw, counts=counts_by_label, response=response)
+        if not best:
+            return True
+        votes, (cage_reading, source, method) = _vote_window_cage(
+            anchor_reading, frames_by_cam.get(cage_camera, []), anchor_pts)
+        window_meta = {
+            'anchorPts': anchor_pts, 'expectedFrames': int(window_cfg['frames']),
+            'sampledFrames': {key: len(frames) for key, frames in frames_by_cam.items()},
+            'before': before, 'after': after, 'stride': stride, 'timedOut': bool(timed_out),
+        }
+        for key, item in best.items():
+            result = {**item['raw'], 'detections': item['dets'], 'count_by_label': item['counts']}
+            result.update(model_id=item['response'].model_id, model_version=item['response'].model_version,
+                          model_sha256=item['response'].model_sha256, latency_ms=item['response'].latency_ms)
+            last_counts[key] = item['counts']
+            record = dict(camera_id=key, frame_id=item['seq'], pts=item['pts'], **item['timing'],
+                          w=item['image'].shape[1], h=item['image'].shape[0], **result)
+            output.add(record)
+            channels[key].publish(dict(t='det', **record))
+            evidence.write_live(key, item['image'], result)
+            at = timeline.monotonic_at(item['pts'])
+            evidence.observe(key, item['image'], result, item['seq'], at=at)
+            saved = list(evidence.group_rules.get(key) or [key])
+            if cage_camera not in saved and cage_camera in cameras:
+                saved.append(cage_camera)
+            snaps = {}
+            for cam in set(saved) | {key, cage_camera}:
+                if cam == key:
+                    snaps[cam] = evidence.snapshot(item['image'], item['seq'], at, result, item['dets'])
+                    continue
+                if cam == cage_camera and cam in anchor_items:
+                    aimage, atiming, apts, aseq = anchor_items[cam]
+                    snaps[cam] = evidence.snapshot(aimage, aseq, timeline.monotonic_at(apts), {}, [])
+                    continue
+                slot = slots.get(cam)
+                if slot is not None and slot.ring_ready():
+                    near = slot.ring_anchor_by_pts(
+                        item['pts'], tolerance_ms=max(120, int(window_cfg['sync_tolerance_ms'])))
+                    if near is not None:
+                        try:
+                            (fobj, timing2), pts2, _src2, seq2 = near
+                            snaps[cam] = evidence.snapshot(
+                                fobj.to_ndarray(format='bgr24'), seq2,
+                                timeline.monotonic_at(int(pts2)), {}, [])
+                        except Exception:  # noqa: BLE001
+                            pass
+            wall_at = (timeline.t0_epoch_ms + int(item['pts'])) / 1000.0
+            anchor_wall = (timeline.t0_epoch_ms + anchor_pts) / 1000.0
+            sample = (chassis_bridge.aligned_sample(anchor_wall) if chassis_bridge is not None else
+                      {'status': 'unverified', 'rowNo': None, 'kind': None, 'fromCard': None, 'toCard': None,
+                       'missionId': None, 'missionStepNumber': None, 'sampledAtUtc': None, 'phase': None,
+                       'sampledOffsetMs': None})
+            layer = layer_of(key)
+            cage_no = int(cage_reading['number']) if cage_reading else None
+            row_no = sample.get('rowNo') if sample.get('status') == 'ok' else None
+            cage_id = None
+            if row_no:
+                cage_id = (f"row{row_no}-cage{cage_no:02d}" if cage_no
+                           else f"row{row_no}-layer{layer}-cageunknown")
+            event_stamp = time.strftime('%Y%m%d-%H%M%S', time.localtime(anchor_wall))
+            stop_event_id = f"vision-{event_stamp}-{int(anchor_wall * 1000) % 1000:03d}-{key}"
+            caps = chassis_vision.get('capabilities') or [capability]
+            stops_enabled = bool(chassis_bridge is not None and chassis_vision.get('enabled', True)
+                                 and capability in caps)
+            require_row = bool(chassis_vision.get('require_row', True))
+            require_cage = bool(chassis_vision.get('require_cage', True))
+            skip_reason = None
+            if not stops_enabled:
+                skip_reason = 'disabled'
+            elif not sample.get('missionId'):
+                skip_reason = 'no_mission'
+            elif require_row and not row_no:
+                skip_reason = 'row_unverified'
+            elif require_cage and not cage_no:
+                skip_reason = 'cage_unverified'
+            if skip_reason:
+                stop_meta = {'status': 'skipped', 'reason': skip_reason}
+            else:
+                if cage_id is None:   # require_row=false 放开时的兜底
+                    cage_id = (f"rowna-cage{cage_no:02d}" if cage_no
+                               else f"row{row_no if row_no else 'na'}-layer{layer}-cageunknown")
+                stop_meta = {'status': 'pending', 'eventId': stop_event_id}
+            created = evidence.record_hit(
+                key, item['dets'], cage_reading, now=time.monotonic(), snapshots=snaps,
+                cage_source=source, method=method, votes=votes,
+                selected_score=item['score'], window=window_meta, frame_at=wall_at,
+                chassis=sample, cage_id=cage_id, chassis_stop=stop_meta)
+            if created and not skip_reason and chassis_bridge is not None and sample.get('missionId'):
+                chassis_bridge.submit_stop(
+                    stop_event_id, cage_id, str(sample['missionId']),
+                    str(chassis_vision.get('event_type') or 'suspected_dead_chicken'))
+            gate_state['window_hits'] += 1
+            gate_state['window_hits_by_cam'][key] += 1
+            status['positive'] += 1
+        try:
+            created = evidence.flush_expired(time.monotonic())
+            if created:
+                status['lastEvents'] = created
+        except Exception as error:  # noqa: BLE001 - 存图失败不能中断检测
+            logger.warning('成组保存失败：%s', error)
+        return True
+
+    def run_cage_window_tick(now, active):
+        """cam05 居中 → 开窗 → 附近 10 帧推理 → 最佳帧 → 按 (层,笼号) 合并落盘。"""
+        consumed = False
+        gate_cam = cage_camera
+        gate_slot = slots.get(gate_cam)
+        # 1) 门控采样（gate_fps）：只有 cam05 识别到笼号居中才允许开窗
+        gate_ready = gate_cam in active and gate_cam in ready_cameras and gate_slot is not None \
+            and gate_slot.ring_ready()
+        if gate_ready and now - gate_state['last_gate_at'] >= 1.0 / float(window_cfg['gate_fps']):
+            latest = gate_slot.ring_latest()
+            gate_state['last_gate_at'] = now
+            if latest is not None:
+                consumed = True
+                try:
+                    image, _timing, pts, seq = _decode_ring_item(latest)
+                    reading = recognize_cage_number(image, min_score=cage_min_score)
+                except Exception as error:  # noqa: BLE001
+                    logger.warning('笼号识别异常：%s', error)
+                    reading = None
+                    pts, seq = 0, 0
+                centered = bool(reading is not None and cage_is_centered(reading, cage_range)
+                                and reading.score >= cage_min_score)
+                gate_state['centered'] = centered
+                reading_dict = None
+                if reading is not None and int(reading.number) > 0:
+                    reading_dict = {'number': int(reading.number),
+                                    'centerX': round(float(reading.center_x), 4),
+                                    'score': round(float(reading.score), 4)}
+                status['cage'] = {'centered': centered, **(reading_dict or {})}
+                if centered and gate_state['state'] == 'idle' \
+                        and now - gate_state['last_window_at'] >= float(window_cfg['release_seconds']):
+                    gate_state.update(state='collecting', anchor_pts=int(pts), anchor_seq=int(seq),
+                                      anchor_ts=now, anchor_reading=reading_dict)
+                    gate_state['last_window_at'] = now
+        # 2) 收窗：cam05 锚点后的 after 帧到齐，或等待超 max_wait_ms
+        if gate_state['state'] == 'collecting':
+            reached = False
+            if gate_slot is not None and gate_slot.ring_ready():
+                latest_seq = gate_slot.ring_at_or_after_seq(gate_state['anchor_seq'],
+                                                             int(window_cfg['after']), int(window_cfg['stride']))
+                if latest_seq is not None and latest_seq >= gate_state['anchor_seq'] + \
+                        int(window_cfg['after']) * int(window_cfg['stride']):
+                    reached = True
+            timed_out = (now - gate_state['anchor_ts']) * 1000.0 >= float(window_cfg['max_wait_ms'])
+            if reached or timed_out:
+                consumed = close_cage_window(now, timed_out=timed_out) or consumed
+        # 3) 预览/观察节拍（capture_fps）：与窗口无关，保证实时画面不断
+        for key in active:
+            if key not in ready_cameras or now < next_preview[key]:
+                continue
+            slot = slots.get(key)
+            if slot is None or not slot.ring_ready():
+                continue
+            latest = slot.ring_latest()
+            if latest is None:
+                continue
+            try:
+                image, _timing, pts, seq = _decode_ring_item(latest)
+            except Exception:  # noqa: BLE001
+                continue
+            if (time.monotonic() - timeline.monotonic_at(pts)) > float(settings['max_frame_age_seconds']):
+                continue
+            next_preview[key] = now + 1.0 / max(0.2, float(capture_fps))
+            evidence.write_live(key, image, {})
+            evidence.observe(key, image, {}, seq, at=timeline.monotonic_at(pts))
+            if key not in detect_cameras:
+                last_counts[key] = {}
+            consumed = True
+        status['gate'] = {'centered': gate_state['centered'], 'windows': gate_state['windows'],
+                          'windowHits': gate_state['window_hits'],
+                          'lastWindowAt': gate_state['last_window_at'] if gate_state['windows'] else None}
+        return consumed
+
     try:
         if pipeline in {'inference', 'frames'} and own_runtime:
             runtime = InferenceRuntime(build_configured_adapters(config))
@@ -619,7 +990,8 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
         if need_slots:
             slots = {
                 key: InspectionFrameSlot(
-                    recorders[key].channels[key] if key in recorders else FrameTimingChannel(), timeline)
+                    recorders[key].channels[key] if key in recorders else FrameTimingChannel(), timeline,
+                    ring_capacity=ring_capacity)
                 for key in cameras
             }
         if preview:
@@ -719,7 +1091,10 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                     status['state'] = 'running' if all(key in ready_cameras for key in active) else 'starting'
 
             if cage_mode:
-                consumed = run_cage_tick(now, len(cameras))
+                if window_cfg:
+                    consumed = run_cage_window_tick(now, active)
+                else:
+                    consumed = run_cage_tick(now, len(cameras))
             else:
                 consumed = False
                 # ---------- 攒一批到期相机的最新帧，一次模型调用 ---------- #

@@ -173,6 +173,7 @@ CREATE TABLE IF NOT EXISTS media_assets (
     mime_type TEXT NOT NULL,
     quality_state TEXT NOT NULL,
     cage_id TEXT,
+    metadata JSONB,
     captured_at TEXT NOT NULL,
     created_at TEXT NOT NULL
 );

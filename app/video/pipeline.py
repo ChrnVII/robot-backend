@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import threading
+from collections import deque
 from typing import Any
 
 from app.video.codec import FLAG_KEY, FLAG_RST
@@ -21,19 +22,24 @@ logger = logging.getLogger(__name__)
 
 
 class FrameSlot:
-    """只保留**最新一帧**。写者永不阻塞，读者拿走即清空。
+    """只保留**最新一帧**；可选环形缓冲保留最近 N 帧供“居中十帧窗口”取用。
 
     这是「推理慢不会拖垮视频」的关键：推理线程偶尔卡一下，中间帧直接丢弃，
     下一轮拿到的还是当前最新帧，永远不会出现越来越长的积压。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, ring_capacity: int = 0) -> None:
         self._cv = threading.Condition()
         self._frame: Any = None
         self._pts_ms = 0
         self._src_pts_ms: int | None = None
         self._fresh = False
         self.dropped = 0
+        # 环形缓冲：capacity=0 表示关闭（旧链路零开销）。元素 (frame, pts, src_pts, seq)。
+        self.ring_capacity = max(0, int(ring_capacity or 0))
+        self._ring: deque | None = deque(maxlen=self.ring_capacity) if self.ring_capacity else None
+        self._ring_seq = 0
+        self.ring_overwritten = 0
 
     def put(self, frame: Any, pts_ms: int, src_pts_ms: int | None = None) -> None:
         with self._cv:
@@ -43,6 +49,11 @@ class FrameSlot:
             self._pts_ms = pts_ms
             self._src_pts_ms = src_pts_ms
             self._fresh = True
+            if self._ring is not None:
+                if len(self._ring) == self._ring.maxlen:
+                    self.ring_overwritten += 1
+                self._ring_seq += 1
+                self._ring.append((frame, int(pts_ms), src_pts_ms, self._ring_seq))
             self._cv.notify()
 
     def take(self, timeout: float = 0.5) -> tuple[Any, int, int | None] | None:
@@ -56,6 +67,75 @@ class FrameSlot:
             self._frame = None
             self._fresh = False
             return item
+
+    # ------------------------- 环形缓冲（仅 cage 窗口用） ------------------------- #
+
+    def ring_ready(self) -> bool:
+        return self._ring is not None
+
+    def ring_snapshot(self) -> list[tuple[Any, int, int | None, int]]:
+        with self._cv:
+            return list(self._ring) if self._ring is not None else []
+
+    def ring_latest(self) -> tuple[Any, int, int | None, int] | None:
+        with self._cv:
+            if not self._ring:
+                return None
+            return self._ring[-1]
+
+    def ring_by_seq(self) -> dict[int, tuple[Any, int, int | None, int]]:
+        with self._cv:
+            return {item[3]: item for item in (self._ring or ())}
+
+    def ring_window_by_seq(self, anchor_seq: int, before: int, after: int,
+                           stride: int = 1) -> dict[int, tuple[Any, int, int | None, int]]:
+        """以锚点 seq 为中心取“前 before + 锚点 + 后 after”目标帧（步长 stride）。
+
+        返回 {目标序号: ring item}；环里没有的目标序号不出现（调用方判缺失）。
+        """
+        stride = max(1, int(stride))
+        with self._cv:
+            available = {item[3]: item for item in (self._ring or ())}
+        wanted: dict[int, tuple[Any, int, int | None, int]] = {}
+        for offset in range(-before * stride, after * stride + 1, stride):
+            seq = anchor_seq + offset
+            if seq in available:
+                wanted[seq] = available[seq]
+        return wanted
+
+    def ring_anchor_by_pts(self, anchor_pts: int, tolerance_ms: int) -> tuple[Any, int, int | None, int] | None:
+        """按到达时钟在环内找离 anchor_pts 最近且不超出容差的帧（跨相机配对锚点）。"""
+        with self._cv:
+            items = list(self._ring or ())
+        best = None
+        best_gap = None
+        for item in items:
+            gap = abs(int(item[1]) - int(anchor_pts))
+            if best_gap is None or gap < best_gap:
+                best, best_gap = item, gap
+        if best is None or best_gap is None or best_gap > max(0, int(tolerance_ms)):
+            return None
+        return best
+
+    def ring_window_by_pts(self, anchor_pts: int, before: int, after: int, stride: int = 1,
+                           tolerance_ms: int = 60) -> tuple[tuple[Any, int, int | None, int] | None,
+                                                              list[tuple[Any, int, int | None, int]]]:
+        """跨相机窗口：先用到达时间对齐到锚点帧，再按 seq 取前/后帧。
+
+        返回 (锚点帧或 None, 按序号排序的窗口帧列表)。
+        """
+        anchor = self.ring_anchor_by_pts(anchor_pts, tolerance_ms)
+        if anchor is None:
+            return None, []
+        wanted = self.ring_window_by_seq(anchor[3], before, after, stride)
+        return anchor, [wanted[seq] for seq in sorted(wanted)]
+
+    def ring_at_or_after_seq(self, anchor_seq: int, after: int, stride: int = 1) -> int | None:
+        """当前环里最新 seq；用于判断锚点后的 after 帧是否已到齐。"""
+        with self._cv:
+            if not self._ring:
+                return None
+            return self._ring[-1][3]
 
 
 class ViewerClient:

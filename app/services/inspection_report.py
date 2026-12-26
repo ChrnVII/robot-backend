@@ -87,6 +87,22 @@ def list_tasks(cams_root: Path) -> list[dict[str, Any]]:
 
 # ------------------------------------------------------------------ 事件读写
 
+def place_label(event: Mapping[str, Any]) -> str:
+    """层位 + 位置（底层排号/笼号）：第1层　第7排·08号笼；排号待核对/笼号待核实。"""
+    layer = str(event.get("layerLabel") or LAYER_LABELS.get(str(event.get("layer")), "—"))
+    cage = event.get("cageNumber")
+    if cage not in (None, ""):
+        digits = str(cage).strip()
+        cage_text = f"{int(digits):02d}号笼" if digits.isdigit() else f"{cage}号笼"
+    else:
+        cage_text = "笼号待核实"
+    if event.get("chassis") is None and event.get("rowNo") is None:
+        return f"{layer}　{cage_text}"
+    row = event.get("rowNo")
+    row_text = f"第 {row} 排" if row not in (None, "") else "排号待核对"
+    return f"{layer}　{row_text} · {cage_text}"
+
+
 def list_events(directory: Path) -> list[dict[str, Any]]:
     events_dir = directory / "events"
     if not events_dir.is_dir():
@@ -112,6 +128,8 @@ def update_event_cage(directory: Path, event_id: str, cage_number: str) -> dict[
     payload = _read_json(event_dir / "event.json", {}) or {}
     payload["cageNumber"] = cage_number or None
     payload["cageNumberSource"] = "manual" if cage_number else None
+    if cage_number:
+        payload["method"] = "手工校正"
     (event_dir / "event.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     index_path = directory / "events" / "index.json"
     index = _read_json(index_path, []) or []
@@ -368,7 +386,8 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
         trigger = "、".join(event.get("triggerCameras") or []) or "—"
         table_data.append([
             P(f"{index:03d}", cell_center),
-            P(f"{esc(layer_label)}　{cage_text}", cell),
+            P(esc(place_label(event)) if (event.get("chassis") is not None or event.get("rowNo") is not None)
+              else f"{esc(layer_label)}　{cage_text}", cell),
             P(esc(fmt_time(event.get("time"))), cell),
             P(str(event.get("boxCount") if event.get("boxCount") is not None else "—"), cell_center),
             P(esc(fmt_score(event.get("maxScore"))), cell_center),
@@ -440,9 +459,12 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
         layer_label = str(event.get("layerLabel") or LAYER_LABELS.get(str(event.get("layer")), "—"))
         cage = event.get("cageNumber")
         cage_text = f"{esc(cage)}号笼" if cage not in (None, "") else "待核实"
-        story.append(P(f"#{index:03d}　{esc(layer_label)}　{cage_text}", title))
+        if event.get("chassis") is not None or event.get("rowNo") is not None:
+            story.append(P(f"#{index:03d}　{esc(place_label(event))}", title))
+        else:
+            story.append(P(f"#{index:03d}　{esc(layer_label)}　{cage_text}", title))
         trigger = "、".join(event.get("triggerCameras") or []) or "—"
-        method = "居中识别" if event.get("cageNumber") else "编号待核实"
+        method = str(event.get("method") or ("居中识别" if event.get("cageNumber") else "编号待核实"))
         story.append(P(f"{esc(method)} · 取证 {esc(fmt_time(event.get('time')))} · 触发 {esc(trigger)} · "
                        f"合并命中 {event.get('mergedHits') or 1} 次 · 最高分 {esc(fmt_score(event.get('maxScore')))}",
                        small))
