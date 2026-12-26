@@ -283,6 +283,9 @@ class CageEvidenceWriter:
         if self.cage_camera not in saved_cameras and self.cage_camera in self.camera_ids:
             saved_cameras.append(self.cage_camera)
         quality = self.settings.jpeg_quality
+        # 快照新鲜度按“命中时刻”判断：合并事件要等窗口结束才落盘，不能用落盘时刻
+        # 去比最佳帧的时刻（否则 7.36s 合并窗口后全部被误判为 frame_too_old）。
+        reference_at = candidate.trigger_snapshot.at
         moment = datetime.fromtimestamp(candidate.frame_time, TZ)
         self._event_seq += 1
         event_id = f"{moment.strftime('%Y%m%d-%H%M%S')}_{trigger}"
@@ -305,7 +308,7 @@ class CageEvidenceWriter:
                 if snapshot is None:
                     missing[camera_id] = "no_frame"
                     continue
-                if abs(now - snapshot.at) > self.settings.max_snapshot_age:
+                if abs(reference_at - snapshot.at) > self.settings.max_snapshot_age:
                     missing[camera_id] = "frame_too_old"
                     continue
                 # 只有触发相机（下视角、检出的奇数 cam）画框；上视角/编号图保持原图。

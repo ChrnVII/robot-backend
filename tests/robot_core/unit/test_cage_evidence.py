@@ -68,8 +68,11 @@ class CageEvidenceTest(unittest.TestCase):
         writer.record_hit("cam01", det_high, cage, now=self.now[0])
         created = writer.flush_expired(now=self.now[0] + 1.0)
         self.assertEqual(created, [])  # 仍在合并窗口内
-        created = writer.flush_expired(now=self.now[0] + 8.0)
+        self.now[0] += 8.0
+        created = writer.flush_expired(now=self.now[0])
         self.assertEqual(len(created), 1)
+        event_json = json.loads((self.root / "events" / created[0] / "event.json").read_text(encoding="utf-8"))
+        self.assertEqual(event_json["missingCameras"], {}, "合并窗口结束后不应误判快照过期")
 
         event_dir = self.root / "events" / created[0]
         event = json.loads((event_dir / "event.json").read_text(encoding="utf-8"))
