@@ -4320,6 +4320,31 @@
         }
       }
     },
+    "/api/v1/cloud-link/sync": {
+      "post": {
+        "tags": [
+          "cloud-link",
+          "cloud-link"
+        ],
+        "summary": "Cloud Sync Now",
+        "description": "本地手动触发一次共享根目录全量同步到平台。",
+        "operationId": "cloud_sync_now_api_v1_cloud_link_sync_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Cloud Sync Now Api V1 Cloud Link Sync Post"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/cloud-link/status": {
       "get": {
         "tags": [
@@ -5504,6 +5529,11 @@
           "liveFrames": {
             "type": "boolean",
             "title": "Liveframes",
+            "default": false
+          },
+          "syncAfterFinish": {
+            "type": "boolean",
+            "title": "Syncafterfinish",
             "default": false
           }
         },
