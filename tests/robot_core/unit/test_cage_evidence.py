@@ -1,3 +1,5 @@
+import pytest
+
 import json
 import tempfile
 import unittest
@@ -5,6 +7,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+pytestmark = pytest.mark.no_database
 
 from app.robot_core.inspection.cage_evidence import CageEvidenceWriter, layer_of
 from app.robot_core.inspection.group_evidence import GroupSaveSettings
@@ -120,6 +124,32 @@ class CageEvidenceTest(unittest.TestCase):
         self.assertEqual(len(index), 1)
         self.assertEqual(index[0]["cageNumber"], 3)
         self.assertEqual(index[0]["layer"], "L1")
+
+
+    def test_chassis_fields_and_stop_receipt(self):
+        writer = self._writer()
+        self._observe_tick(writer, 1)
+        det = [{"label": "dead-bottom", "confidence": 0.81, "bbox_xyxy": [10, 10, 40, 40]}]
+        cage = {"number": 8, "centerX": 0.51, "score": 0.83}
+        chassis = {"status": "ok", "rowNo": 7, "kind": "aisle", "missionId": "m-1"}
+        created = writer.record_hit(
+            "cam01", det, cage, now=self.now[0], method="多帧识别",
+            selected_score=0.81, chassis=chassis, cage_id="row7-cage08",
+            chassis_stop={"status": "pending", "eventId": "vision-1"})
+        self.assertTrue(created)
+        self.now[0] += 8.0
+        ids = writer.flush_expired(now=self.now[0])
+        self.assertEqual(len(ids), 1)
+        event_path = self.root / "events" / ids[0] / "event.json"
+        event = json.loads(event_path.read_text(encoding="utf-8"))
+        self.assertEqual(event["cageId"], "row7-cage08")
+        self.assertEqual(event["anomalyType"], "疑似死鸡")
+        self.assertEqual(event["chassis"]["rowNo"], 7)
+        self.assertEqual(event["chassisStop"]["status"], "pending")
+        writer.note_stop_result("vision-1", {"status": "accepted", "attempts": 1})
+        updated = json.loads(event_path.read_text(encoding="utf-8"))
+        self.assertEqual(updated["chassisStop"]["status"], "accepted")
+        self.assertEqual(updated["chassisStop"]["attempts"], 1)
 
 
 if __name__ == "__main__":

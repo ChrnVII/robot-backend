@@ -130,6 +130,10 @@ class RtspStreamReader(threading.Thread):
         self._codec: str | None = None
         self._is_hevc = False
         self._seq = 0
+        # 断线告警限频：同一路 60s 内只打第一条，期间失败次数在下一条汇总
+        self._disconnect_logged_at = 0.0
+        self._disconnect_log_interval = 60.0
+        self._disconnect_suppressed = 0
 
     # ---------- PyAV 惰性加载 ---------- #
 
@@ -211,7 +215,7 @@ class RtspStreamReader(threading.Thread):
                     break
                 # FFmpeg 的异常文本会带上完整 RTSP 地址，必须先擦掉口令再落地
                 self.last_error = redact_credentials(exc)
-                logger.warning("RTSP 断开（%s），%.1fs 后重连", self.last_error, self.reconnect_delay)
+                self._warn_disconnect(self.last_error)
                 self._stop_event.wait(self.reconnect_delay)
             except Exception as exc:  # noqa: BLE001 - 线程顶层必须兜住
                 self.connected = False
@@ -227,6 +231,18 @@ class RtspStreamReader(threading.Thread):
                     logger.exception("拉流线程异常，%.1fs 后重连", self.reconnect_delay)
                 self._stop_event.wait(self.reconnect_delay)
         logger.info("摄像头拉流线程退出")
+
+    def _warn_disconnect(self, reason: str) -> None:
+        """断线告警限频：首次立即打，之后每 60s 一条并汇总期间被压下的次数。"""
+        now = time.monotonic()
+        if not self._disconnect_logged_at or now - self._disconnect_logged_at >= self._disconnect_log_interval:
+            suppressed = self._disconnect_suppressed
+            self._disconnect_logged_at = now
+            self._disconnect_suppressed = 0
+            suffix = f"（前 60s 内又失败 {suppressed} 次）" if suppressed else ""
+            logger.warning("RTSP 断开（%s），%.1fs 后重连%s", reason, self.reconnect_delay, suffix)
+        else:
+            self._disconnect_suppressed += 1
 
     def _session(self, av: Any) -> None:
         # PyAV 的 options 值统一给字符串，避免不同版本对类型校验不一致
@@ -281,6 +297,8 @@ class RtspStreamReader(threading.Thread):
             self.sessions += 1
             self.last_error = ""
             self.connected = True
+            self._disconnect_logged_at = 0.0
+            self._disconnect_suppressed = 0
             logger.info(
                 "摄像头预览就绪：编码=%s codec=%s 分辨率=%dx%d 时基=%s",
                 codec_name, self._codec, width, height, in_tb,

@@ -335,6 +335,19 @@ assert_alive() {
   fi
 }
 
+# 单文件日志超过阈值（默认 20MB）时切成 .1（只保留一份历史），避免长期运行把磁盘写满。
+MAX_LOG_BYTES="${ROBOT_LOG_MAX_BYTES:-20971520}"
+rotate_log() {
+  local file="$1" size
+  [ -f "$file" ] || return 0
+  size="$(wc -c < "$file" 2>/dev/null || echo 0)"
+  if [ "${size:-0}" -ge "$MAX_LOG_BYTES" ]; then
+    mv -f "$file" "$file.1" 2>/dev/null || true
+    : > "$file"
+    log "日志超过 $((MAX_LOG_BYTES / 1048576))MB，已切分：$(basename "$file") -> $(basename "$file").1"
+  fi
+}
+
 start_component() {
   local name="$1" module="$2" pid
   pid="$(pid_of "$name" || true)"
@@ -343,6 +356,7 @@ start_component() {
     return
   fi
   ensure_not_foreign "$name"
+  rotate_log "$LOG_DIR/$name.log"
   # 9>&- 必不可少：否则子进程继承脚本的锁 fd，脚本退出后锁仍被服务代持，后续 stop 全被卡住。
   nohup .venv/bin/python -m "$module" --config "$CONFIG" >> "$LOG_DIR/$name.log" 2>&1 9>&- &
   printf '%s' "$!" > "$RUN_DIR/$name.pid"
@@ -361,6 +375,7 @@ start_backend() {
     pids="$(port_pids)"
     die "端口 $BACKEND_PORT 已被占用${pids:+（pid=$pids）}，拒绝重复启动；查占用者: sudo ss -ltnp 'sport = :$BACKEND_PORT'"
   fi
+  rotate_log "$LOG_DIR/backend.log"
   nohup .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port "$BACKEND_PORT" --no-access-log \
     >> "$LOG_DIR/backend.log" 2>&1 9>&- &
   printf '%s' "$!" > "$RUN_DIR/backend.pid"

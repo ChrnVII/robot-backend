@@ -1,4 +1,6 @@
 """巡检报告生成单元测试：PDF 产物、事件、相机统计、缺失说明、笼号手改。"""
+import pytest
+
 import json
 import tempfile
 import unittest
@@ -6,6 +8,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+pytestmark = pytest.mark.no_database
 
 from app.services import inspection_report as report
 
@@ -91,6 +95,34 @@ class InspectionReportTest(unittest.TestCase):
         self.assertEqual(str(payload["events"][0]["cageNumber"]), "42")
         self.assertEqual(payload["events"][0]["cageNumberSource"], "manual")
         self.assertGreater((self.task / "report" / "report.pdf").stat().st_size, 1000)
+
+    def test_sorted_events_and_internal_links(self):
+        base = self.task / "events" / "20261224-120100_cam01"
+        original = json.loads((base / "event.json").read_text(encoding="utf-8"))
+        extras = [
+            ("b_l1_pending", "L1", "cam01", "cam02", None, "2026-12-24T12:03:00+08:00", {"status": "unverified"}),
+            ("c_l2", "L2", "cam03", "cam04", 3, "2026-12-24T12:02:00+08:00", {"status": "ok", "rowNo": 7}),
+        ]
+        for name, layer, cam, upper, cage, time, chassis in extras:
+            directory = self.task / "events" / name
+            directory.mkdir()
+            for camera in (cam, upper, "cam05"):
+                (directory / f"{camera}_result.jpg").write_bytes(_jpeg_bytes())
+            event = dict(
+                original, eventId=name, layer=layer,
+                layerLabel={"L1": "第1层", "L2": "第2层"}[layer],
+                triggerCameras=[cam], savedCameras=[cam, upper, "cam05"],
+                images={cam: f"{cam}_result.jpg", upper: f"{upper}_result.jpg", "cam05": "cam05_result.jpg"},
+                detections={cam: [{"label": "dead-bottom", "confidence": 0.8}]},
+                views={"lower": cam, "upper": upper, "cage": "cam05"},
+                cageNumber=cage, time=time, chassis=chassis,
+                method="待核实" if cage is None else "多帧识别")
+            (directory / "event.json").write_text(json.dumps(event, ensure_ascii=False), encoding="utf-8")
+        payload = report.build_report(self.task)
+        self.assertEqual([e["layer"] for e in payload["events"]], ["L1", "L1", "L2"])
+        self.assertEqual([e["cageNumber"] for e in payload["events"]], [10, None, 3])
+        raw = (self.task / "report" / "report.pdf").read_bytes()
+        self.assertIn(b"/Link", raw)
 
     def test_resolve_rejects_traversal(self):
         with self.assertRaises(ValueError):

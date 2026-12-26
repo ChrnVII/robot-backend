@@ -13,7 +13,7 @@ import json
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
@@ -199,11 +199,31 @@ def report_pdf_path(directory: Path) -> Path:
     return Path(directory) / "report" / "report.pdf"
 
 
+def _layer_rank(layer: Any) -> int:
+    return {"L1": 1, "L2": 2, "L3": 3, "L4": 4}.get(str(layer or ""), 9)
+
+
+def _sorted_events(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """按 层 → 笼号（待核实排最后）→ 时间 排序，报告与索引一致。"""
+
+    def key(item: Mapping[str, Any]):
+        layer = str(item.get("layer") or "L0")
+        cage = item.get("cageNumber")
+        has_cage = cage not in (None, "")
+        try:
+            cage_number = int(cage) if has_cage else 0
+        except (TypeError, ValueError):
+            cage_number = 0
+        return (_layer_rank(layer), 0 if has_cage else 1, cage_number, str(item.get("time") or ""))
+
+    return sorted((dict(item) for item in events), key=key)
+
+
 def build_report(directory: Path, *, ocr: bool = True) -> dict[str, Any]:
     """读取任务目录，生成 report/report.pdf + report/report.json。ocr 参数保留兼容，已不使用。"""
     directory = Path(directory)
     manifest = _read_json(directory / "task.json", {}) or {}
-    events = [_prepare_event(event) for event in list_events(directory)]
+    events = _sorted_events([_prepare_event(event) for event in list_events(directory)])
     stats = _camera_stats(directory)
     missing_rows: list[dict[str, str]] = []
     by_layer = {layer: 0 for layer in LAYER_LABELS}
@@ -270,6 +290,10 @@ def _register_font() -> str:
     return CJK_FONT
 
 
+POS_ROWS_PER_PAGE = 18
+EVIDENCE_PER_PAGE = 2
+
+
 def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> None:
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_CENTER
@@ -283,7 +307,7 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
     font = _register_font()
     body = ParagraphStyle("body", fontName=font, fontSize=9, leading=13, textColor=colors.HexColor("#1f2937"))
     small = ParagraphStyle("small", fontName=font, fontSize=8, leading=11, textColor=colors.HexColor("#4b5563"))
-    title = ParagraphStyle("title", fontName=font, fontSize=18, leading=24,
+    title = ParagraphStyle("title", fontName=font, fontSize=16, leading=22,
                            textColor=colors.HexColor("#0f172a"), spaceAfter=4)
     h2 = ParagraphStyle("h2", fontName=font, fontSize=12, leading=17,
                         textColor=colors.HexColor("#0f172a"), spaceBefore=8, spaceAfter=4)
@@ -296,6 +320,7 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
     dark = colors.HexColor("#0b3b38")
     light = colors.HexColor("#e6f4f1")
     border = colors.HexColor("#cbd5e1")
+    link = colors.HexColor("#0f766e")
 
     def esc(value: Any) -> str:
         text = "" if value is None else str(value)
@@ -326,6 +351,46 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
         except Exception:  # noqa: BLE001 - 单张图损坏不影响整份报告
             return None
 
+    def event_place(event: Mapping[str, Any]) -> str:
+        if event.get("chassis") is not None or event.get("rowNo") is not None:
+            return place_label(event)
+        layer_label = str(event.get("layerLabel") or LAYER_LABELS.get(str(event.get("layer")), "—"))
+        cage = event.get("cageNumber")
+        return f"{layer_label}　{cage}号笼" if cage not in (None, "") else f"{layer_label}　待核实"
+
+    def evidence_link(index: int) -> str:
+        return f'<a href="#ev-{index:03d}" color="#0f766e">查看</a>'
+
+    def pos_table(chunk: Sequence[Mapping[str, Any]], start: int) -> Table:
+        data = [[
+            P("编号", head_center), P("层位与笼号", head), P("取证时间", head),
+            P("触发框", head_center), P("最高分", head_center), P("层位说明", head), P("证据页", head_center),
+        ]]
+        for offset, event in enumerate(chunk):
+            index = start + offset
+            trigger = "、".join(event.get("triggerCameras") or []) or "—"
+            data.append([
+                P(f"{index:03d}", cell_center),
+                P(esc(event_place(event)), cell),
+                P(esc(fmt_time(event.get("time"))), cell),
+                P(str(event.get("boxCount") if event.get("boxCount") is not None else "—"), cell_center),
+                P(esc(fmt_score(event.get("maxScore"))), cell_center),
+                P(f"触发 {esc(trigger)}", cell),
+                P(evidence_link(index), cell_center),
+            ])
+        table = Table(data, colWidths=[32, 128, 92, 46, 52, 96, 46], repeatRows=1)
+        table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), teal),
+            ("GRID", (0, 0), (-1, -1), 0.4, border),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, light]),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]))
+        return table
+
     story: list[Any] = []
     summary = payload.get("summary") or {}
     events = payload.get("events") or []
@@ -333,12 +398,11 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
     gate = payload.get("cageGate") or {}
     center_range = gate.get("centerRange") or [0.38, 0.62]
 
-    # ---------------- 汇总页 ----------------
+    # ---------------- 汇总首页 ----------------
     story.append(P("巡检机器人", small))
     story.append(P("死鸡巡检报告", title))
     story.append(P("下视角专项 / 整段巡检 · 模型疑似结果，需人工复核", small))
     story.append(Spacer(1, 4 * mm))
-    story.append(P("疑似死鸡位置汇总", h2))
     mode_line = (f"cam1/3/5/7 检测，cam5 编号，框中心 {center_range[0]:.0%}～{center_range[1]:.0%}")
     meta_lines = [
         f"采集批次：{esc(payload.get('folder'))}　{mode_line}",
@@ -374,49 +438,32 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
     story.append(band)
     story.append(Spacer(1, 4 * mm))
 
-    story.append(P("位置清单", h2))
-    table_data = [[
-        P("编号", head_center), P("层位与笼号", head), P("取证时间", head),
-        P("触发框", head_center), P("最高分", head_center), P("层位说明", head), P("证据页", head_center),
-    ]]
-    for index, event in enumerate(events, start=1):
-        layer_label = str(event.get("layerLabel") or LAYER_LABELS.get(str(event.get("layer")), "—"))
-        cage = event.get("cageNumber")
-        cage_text = f"{esc(cage)}号笼" if cage not in (None, "") else "待核实"
-        trigger = "、".join(event.get("triggerCameras") or []) or "—"
-        table_data.append([
-            P(f"{index:03d}", cell_center),
-            P(esc(place_label(event)) if (event.get("chassis") is not None or event.get("rowNo") is not None)
-              else f"{esc(layer_label)}　{cage_text}", cell),
-            P(esc(fmt_time(event.get("time"))), cell),
-            P(str(event.get("boxCount") if event.get("boxCount") is not None else "—"), cell_center),
-            P(esc(fmt_score(event.get("maxScore"))), cell_center),
-            P(f"触发 {esc(trigger)}", cell),
-            P(f"{index + 1} 页", cell_center),
-        ])
-    if len(table_data) == 1:
-        table_data.append([P("本次任务没有成组检测事件", cell)] + [""] * 6)
-    pos_table = Table(table_data, colWidths=[32, 128, 92, 46, 52, 96, 46], repeatRows=1)
-    pos_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), teal),
-        ("GRID", (0, 0), (-1, -1), 0.4, border),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, light]),
-        ("LEFTPADDING", (0, 0), (-1, -1), 4),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-        ("TOPPADDING", (0, 0), (-1, -1), 3),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-    ]))
-    story.append(pos_table)
-    story.append(Spacer(1, 3 * mm))
+    # 位置清单：每页最多 POS_ROWS_PER_PAGE 行；首行有跳转到对应证据页的链接
+    if events:
+        total_pages = (len(events) + POS_ROWS_PER_PAGE - 1) // POS_ROWS_PER_PAGE
+        for page_index in range(total_pages):
+            chunk = events[page_index * POS_ROWS_PER_PAGE:(page_index + 1) * POS_ROWS_PER_PAGE]
+            if page_index == 0:
+                story.append(P('<a name="pos-table"/>位置清单', h2))
+            else:
+                story.append(PageBreak())
+                story.append(P("位置清单（续）", h2))
+            story.append(pos_table(chunk, page_index * POS_ROWS_PER_PAGE + 1))
+            story.append(Spacer(1, 2 * mm))
+    else:
+        story.append(P('<a name="pos-table"/>位置清单', h2))
+        story.append(P("本次任务没有成组检测事件。", small))
 
+    # ---------------- 统计与缺失说明（另起一页，避免撑爆位置表页） ----------------
+    story.append(PageBreak())
+    story.append(P("统计与缺失说明", h2))
     scope = (f"统计口径：{esc(model.get('displayName') or payload.get('capability') or '—')} / "
              f"输入长边 {esc(model.get('imgsz') or '—')} px / 2 帧/秒 / 触发阈值 "
              f"{float(model.get('conf') or 0):.2f} / 同层同笼连续命中合并（允许间隔 7.36 秒）。"
              f"cam5 编号中心在画宽 {center_range[0]:.1%} 至 {center_range[1]:.1%} 且目标框中心同范围时才检测；"
              f"事件数不代表确认死亡只数。")
     story.append(P(scope, small))
-    story.append(Spacer(1, 4 * mm))
+    story.append(Spacer(1, 3 * mm))
 
     story.append(P("每路相机统计", h2))
     stats = payload.get("cameraStats") or {}
@@ -453,22 +500,25 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
     story.append(Spacer(1, 3 * mm))
     story.append(P(f"报告生成时间：{esc(fmt_time(payload.get('generatedAt')))}", small))
 
-    # ---------------- 证据页 ----------------
+    # ---------------- 证据页：每页 EVIDENCE_PER_PAGE 组，带返回位置表链接 ----------------
     for index, event in enumerate(events, start=1):
-        story.append(PageBreak())
+        if (index - 1) % EVIDENCE_PER_PAGE == 0:
+            story.append(PageBreak())
+        elif index > 1:
+            story.append(Spacer(1, 3 * mm))
         layer_label = str(event.get("layerLabel") or LAYER_LABELS.get(str(event.get("layer")), "—"))
         cage = event.get("cageNumber")
         cage_text = f"{esc(cage)}号笼" if cage not in (None, "") else "待核实"
-        if event.get("chassis") is not None or event.get("rowNo") is not None:
-            story.append(P(f"#{index:03d}　{esc(place_label(event))}", title))
-        else:
-            story.append(P(f"#{index:03d}　{esc(layer_label)}　{cage_text}", title))
+        heading_place = esc(place_label(event)) if (event.get("chassis") is not None or event.get("rowNo") is not None) else f"{esc(layer_label)}　{cage_text}"
+        story.append(P(
+            f'<a name="ev-{index:03d}"/>#{index:03d}　{heading_place}　'
+            f'<a href="#pos-table" color="#0f766e"><font size="9">返回位置表</font></a>', title))
         trigger = "、".join(event.get("triggerCameras") or []) or "—"
         method = str(event.get("method") or ("居中识别" if event.get("cageNumber") else "编号待核实"))
         story.append(P(f"{esc(method)} · 取证 {esc(fmt_time(event.get('time')))} · 触发 {esc(trigger)} · "
                        f"合并命中 {event.get('mergedHits') or 1} 次 · 最高分 {esc(fmt_score(event.get('maxScore')))}",
                        small))
-        story.append(Spacer(1, 2 * mm))
+        story.append(Spacer(1, 1.5 * mm))
 
         views = event.get("views") or {}
         lower = views.get("lower")
@@ -489,10 +539,10 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
             filename = images.get(camera_id) if isinstance(images, Mapping) else None
             if not filename:
                 return P(f"{esc(camera_id)} {esc(caption)}<br/>（缺失）", small)
-            flow = add_image(event_dir / str(filename), 250, 190)
+            flow = add_image(event_dir / str(filename), 236, 112)
             if flow is None:
                 return P(f"{esc(camera_id)} {esc(caption)}<br/>（图片无法读取）", small)
-            return [flow, Spacer(1, 1.5 * mm), P(f"{esc(camera_id)} {esc(caption)}", small)]
+            return [flow, Spacer(1, 1 * mm), P(f"{esc(camera_id)} {esc(caption)}", small)]
 
         lower_caption = f"下视角（检测框 {fmt_score(lower_score)}）"
         right_cell = image_cell(upper, "上视角（对照，无框）")
@@ -503,24 +553,35 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
             ("INNERGRID", (0, 0), (-1, -1), 0.4, border),
             ("LEFTPADDING", (0, 0), (-1, -1), 6),
             ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-            ("TOPPADDING", (0, 0), (-1, -1), 6),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
         ]))
         story.append(grid)
-        story.append(Spacer(1, 3 * mm))
+        story.append(Spacer(1, 2 * mm))
 
         cage_filename = images.get(cage_cam) if isinstance(images, Mapping) else None
-        cage_flow = add_image(event_dir / str(cage_filename), 360, 230) if cage_filename else None
+        cage_flow = add_image(event_dir / str(cage_filename), 230, 96) if cage_filename else None
         if cage_flow is not None:
-            story.append(P(f"{esc(cage_cam)} 同步笼号画面（{esc(cage_text)}）", small))
-            story.append(Spacer(1, 1.5 * mm))
-            story.append(cage_flow)
+            inner = Table([[
+                cage_flow,
+                P(f"{esc(cage_cam)} 同步笼号画面（{esc(cage_text)}）<br/>"
+                  f"层位：{esc(layer_label)}<br/>"
+                  + ("排号：" + esc(f"第 {event.get('rowNo')} 排") if event.get("rowNo") not in (None, "")
+                     else ("排号待核对" if event.get("chassis") is not None else "排号未绑定"))
+                  + (f"<br/>异常类型：疑似死鸡"), small),
+            ]], colWidths=[240, 290])
+            inner.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 2),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+            ]))
+            story.append(inner)
         else:
             story.append(P(f"{esc(cage_cam)} 同步笼号画面：（缺失）", small))
 
         missing = event.get("missingCameras") or {}
         if missing:
-            story.append(Spacer(1, 2 * mm))
+            story.append(Spacer(1, 1.5 * mm))
             story.append(P("缺失：" + "；".join(
                 f"{esc(cam)} {esc(MISSING_REASON.get(str(reason), str(reason)))}"
                 for cam, reason in missing.items()), small))
@@ -530,4 +591,4 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
         leftMargin=30, rightMargin=30, topMargin=28, bottomMargin=28,
         title=f"巡检报告 - {payload.get('taskName')}", author="巡检机器人",
     )
-    doc.build(story)
+    doc.multiBuild(story)
