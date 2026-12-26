@@ -537,6 +537,25 @@ async def _camera_snapshot(payload: dict[str, Any], ctx: HandlerContext) -> dict
     }
 
 
+async def _inspection_frame(payload: dict[str, Any], ctx: HandlerContext) -> dict[str, Any]:
+    """读取巡检任务的实时结果图（.live/latest.jpg），JPEG 走快照二次通道回传。
+
+    与 _camera_snapshot 一样：回包只带元信息，平台只在内存里把图交给等待中的请求。
+    """
+    if ctx.snapshots is None:
+        raise AgentCommandError(ErrorCode.INTERNAL, "本进程没有配置图像回传通道")
+    request_id = _optional_string(payload, "command_id") or new_id()
+    task_run_id = _required(payload, "task_run_id")
+    camera_id = _camera_id(payload) or _required(payload, "camera_id")
+    if len(task_run_id) > 128 or "/" in task_run_id or "\\" in task_run_id:
+        raise AgentCommandError(ErrorCode.INVALID_ARGUMENTS, "task_run_id 不合法")
+    image = await _backend(ctx).inspection_frame(task_run_id, camera_id)
+    await ctx.snapshots(
+        request_id, image, {"size": len(image), "captured_at": str(time.time())}
+    )
+    return {"request_id": request_id, "size": len(image), "camera_id": camera_id, "task_run_id": task_run_id}
+
+
 # --- 参数小工具 ---------------------------------------------------------
 
 
@@ -597,6 +616,7 @@ _HANDLERS: dict[CommandName, Callable[[dict[str, Any], HandlerContext], Any]] = 
     CommandName.CAMERA_PRESET_LIST: _camera_preset_list,
     CommandName.CAMERA_PRESET_GOTO: _camera_preset_goto,
     CommandName.CAMERA_SNAPSHOT: _camera_snapshot,
+    CommandName.INSPECTION_FRAME: _inspection_frame,
 }
 
 # 白名单与实现必须一一对应。少了说明枚举扩容却没写 handler，

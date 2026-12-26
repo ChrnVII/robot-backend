@@ -94,6 +94,11 @@ class CommandName(str, Enum):
     CAMERA_SNAPSHOT = "camera.snapshot"        # 回包只带元信息，图像走独立二进制通道
     CAMERA_STATE = "camera.state"              # 读取当前云台/预置点，用于纠正 unknown
 
+    # --- 任务实时结果 -----------------------------------------------------
+    # 取引擎正在写的 .live 结果图（带检测框）：JPEG 走 /snapshot/{command_id} 二次通道
+    # 在内存里中转给浏览器，平台不落盘、不入库。
+    INSPECTION_FRAME = "inspection.frame"
+
 
 #: B 端**当前构建**能执行的命令。
 #:
@@ -119,6 +124,7 @@ AGENT_ALLOWED_COMMANDS: frozenset[CommandName] = frozenset(
         CommandName.CAMERA_PRESET_LIST,
         CommandName.CAMERA_PRESET_GOTO,
         CommandName.CAMERA_SNAPSHOT,
+        CommandName.INSPECTION_FRAME,
     }
 )
 

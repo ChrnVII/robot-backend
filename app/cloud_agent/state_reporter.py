@@ -89,6 +89,7 @@ class StateReporter:
         self._last_camera_at = 0.0
         self._last_link: dict[str, Any] = {}
         self._last_link_at = 0.0
+        self._last_inspection: dict[str, Any] | None = None
 
     # --- 生命周期 -------------------------------------------------------
 
@@ -188,6 +189,13 @@ class StateReporter:
             if group:
                 payload[name] = group
 
+        try:
+            inspection_group = await self._inspection_group()
+            if inspection_group:
+                payload["inspection"] = inspection_group
+        except Exception as exc:  # noqa: BLE001 - 单组失败不拖垮整帧
+            logger.debug("状态组 inspection 采集失败：%s", exc)
+
         # 什么都没有（后端挂了、也没媒体会话）：不推进版本，
         # 否则"版本在涨、内容全空"会让页面以为数据很新。
         if not payload:
@@ -201,6 +209,39 @@ class StateReporter:
             "epoch": PROCESS_EPOCH,
             **payload,
         }
+
+    async def _inspection_group(self) -> dict[str, Any] | None:
+        """当前巡检任务精简摘要（1s 一帧），供云端监控页显示任务名与实时结果图。"""
+        try:
+            active = await self.backend.active_inspection()
+        except Exception as exc:  # noqa: BLE001 - 本机 backend 短暂抖动时沿用上一拍结果
+            logger.debug("读取当前巡检任务失败：%s", exc)
+            return self._last_inspection
+
+        state = str(active.get("state") or "idle").strip() or "idle"
+        task_run_id = str(active.get("taskRunId") or "")
+        if state in {"idle", "completed", "stopped", "failed", "aborted"} or not task_run_id:
+            group: dict[str, Any] = {"active": False}
+        else:
+            cams = [str(c) for c in (active.get("cameraIds") or []) if isinstance(c, str)][:8]
+
+            def _count(key: str) -> int:
+                value = active.get(key)
+                return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+            group = {
+                "active": True,
+                "task_name": str(active.get("taskName") or ""),
+                "task_run_id": task_run_id,
+                "state": state,
+                "mode": str(active.get("mode") or ""),
+                "pipeline": str(active.get("pipeline") or ""),
+                "camera_ids": cams,
+                "processed": _count("processed"),
+                "positive": _count("positive"),
+            }
+        self._last_inspection = group
+        return group
 
     def _camera_group(self, health: dict[str, Any], now: float) -> dict[str, Any] | None:
         """相机在线与否。变化时才重采（10s 兜底），减少对 robot-core 的打扰。"""

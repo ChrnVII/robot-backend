@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -30,6 +31,7 @@ logger = logging.getLogger("robot-cloud-agent")
 
 DEFAULT_TIMEOUT = 8.0
 SNAPSHOT_TIMEOUT = 15.0
+INSPECTION_FRAME_TIMEOUT = 5.0
 
 
 class LocalBackend:
@@ -168,6 +170,29 @@ class LocalBackend:
         """
         data = await self._call("GET", "/api/v1/robot/state", timeout=3.0)
         return data if isinstance(data, dict) else {}
+
+    async def active_inspection(self) -> dict[str, Any]:
+        """本机当前巡检任务状态（无任务时 {"state": "idle"}），供状态上报用。"""
+        data = await self._call("GET", "/api/v1/inspections/active", timeout=3.0)
+        return data if isinstance(data, dict) else {}
+
+    async def inspection_frame(self, task_run_id: str, camera_id: str) -> bytes:
+        """读取引擎正在覆盖写的 .live/latest.jpg（带检测框 JPEG），不存在时报 FILE_NOT_FOUND。"""
+        tid = quote(str(task_run_id), safe="")
+        cid = quote(str(camera_id), safe="")
+        path = f"/api/v1/inspections/{tid}/cameras/{cid}/frame"
+        try:
+            response = await self._call("GET", path, timeout=INSPECTION_FRAME_TIMEOUT, raw=True)
+        except AgentCommandError as exc:
+            if exc.code is ErrorCode.CAMERA_UNAVAILABLE:
+                raise AgentCommandError(
+                    ErrorCode.FILE_NOT_FOUND, "该路暂无实时结果图（任务可能已结束或尚未出帧）"
+                ) from exc
+            raise
+        body = response.content
+        if not body.startswith(b"\xff\xd8"):
+            raise AgentCommandError(ErrorCode.FILE_NOT_FOUND, "该路实时帧尚未生成 JPEG")
+        return body
 
     async def presets(self, camera_id: str | None = None) -> dict[str, Any]:
         params = {"cameraId": camera_id} if camera_id else None
