@@ -149,7 +149,7 @@ def test_invalid_frame_settings_rejected(settings):
 
 
 def test_frames_pipeline_writes_images_and_no_video(tmp_path, monkeypatch):
-    setup_streams(tmp_path, monkeypatch)
+    setup_streams(tmp_path, monkeypatch, decode_main=True)
     result = engine.run(config_for(tmp_path, capture_fps=5), mode='single', task_run_id='frames-1',
                         duration_seconds=1.2, output_directory=tmp_path / 'result',
                         pipeline='frames', inference_runtime=Runtime())
@@ -170,7 +170,7 @@ def test_frames_pipeline_writes_images_and_no_video(tmp_path, monkeypatch):
 
 def test_frames_pipeline_keeps_one_image_for_stable_scene(tmp_path, monkeypatch):
     """Runtime 每帧都返回 1 个目标：稳定场景下只该存「出现」那一张。"""
-    setup_streams(tmp_path, monkeypatch)
+    setup_streams(tmp_path, monkeypatch, decode_main=True)
     result = engine.run(config_for(tmp_path, capture_fps=5), mode='single', task_run_id='frames-2',
                         duration_seconds=2.0, output_directory=tmp_path / 'result',
                         pipeline='frames', inference_runtime=Runtime())
@@ -179,7 +179,7 @@ def test_frames_pipeline_keeps_one_image_for_stable_scene(tmp_path, monkeypatch)
 
 
 def test_frames_pipeline_registers_event_images(tmp_path, monkeypatch):
-    setup_streams(tmp_path, monkeypatch)
+    setup_streams(tmp_path, monkeypatch, decode_main=True)
     saved = []
 
     def persist(**kwargs):

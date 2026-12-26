@@ -26,9 +26,13 @@ class Runtime:
                                model_id='test', model_version='1', model_sha256='abc', latency_ms=1)
 
 
-def setup_streams(tmp_path, monkeypatch, *, missing=None, reconnect=None, dead=()):
+def setup_streams(tmp_path, monkeypatch, *, missing=None, reconnect=None, dead=(), decode_main=False):
     main, sub = tmp_path / 'main.mkv', tmp_path / 'sub.mkv'
-    source(main, width=128, height=96)
+    # frames 模式主码流解码取帧，测试里让主码流与子码流同尺寸（与 Runtime 断言一致）
+    if decode_main:
+        source(main)
+    else:
+        source(main, width=128, height=96)
     source(sub)
     instances = []
 
@@ -75,7 +79,8 @@ def setup_streams(tmp_path, monkeypatch, *, missing=None, reconnect=None, dead=(
                             # Substream has a totally different RTP/PTS origin.
                             packet.pts += 90000
                             packet.dts += 90000
-                        yield RecordPacket(packet) if is_main else packet
+                        # frames 模式已改为主码流解码取帧，测试桩需允许主码流 decode
+                        yield (RecordPacket(packet) if (is_main and not decode_main) else packet)
                         if reader._stop_event.wait(.04):
                             return
                         if reader.sessions == 1 and index == 5 and reconnect == ('main' if is_main else 'sub'):

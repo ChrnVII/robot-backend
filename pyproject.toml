@@ -24,6 +24,8 @@ dependencies = [
     # ---- 模型推理能力（torch / ultralytics），感知进程使用 ----
     "torch>=2.2,<3",
     "ultralytics>=8.3,<9",
+    # ---- 巡检报告 PDF 生成（reportlab 自带中文 CID 字体 STSong-Light）----
+    "reportlab>=4,<6",
     # ---- 测试 ----
     "pytest>=8,<9",
     "pytest-asyncio>=0.24",

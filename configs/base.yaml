@@ -154,66 +154,40 @@ models:
     iou: 0.7
     format: pt
     labels: {0: head}
-  # 死鸡检测（双视角配对）：左=上视角偶数号，右=下视角奇数号；成组保存。
-  dead_chicken_yolo:
+  # 死鸡检测（下视角单模型）：仅 cam01/03/05/07 推理；cam05 笼号居中才检测；成组保存。
+  dead_chicken_bottom:
     enabled: false
-    capability: dead_chicken_yolo
-    display_name: 死鸡检测-YOLO11n
+    capability: dead_chicken_bottom
+    display_name: 死鸡检测-下视角
     adapter: yolo
-    path: ../models/dead_chicken/weights/yolo11n-paired-best.pt
-    sha256: 29323d57cf1e7b53c89014848b01caf4376c8da8e6d079e034fb74336d019afd
+    path: ../models/dead_chicken/weights/yolov11n-dead-bottom-best.pt
+    sha256: 2fb5e0822c01984de01d4b2ecb5ab91df76712ab54082dc0be777c15f3b6921b
     device: ${MODEL_DEVICE:-cpu}
     cpu_threads: 4
-    imgsz: 1280
-    conf: 0.3
+    imgsz: 640
+    conf: 0.70
     iou: 0.7
     format: pt
-    labels: {0: dead_top, 1: dead_bottom}
+    labels: {0: dead-bottom}
     profile:
-      inference: paired
+      inference: single
       save_strategy: group
-      paired_inputs: [[cam02, cam01], [cam04, cam03], [cam06, cam05], [cam08, cam07]]
-      trigger_classes: [dead_top, dead_bottom]
+      detect_cameras: [cam01, cam03, cam05, cam07]
+      trigger_classes: [dead-bottom]
       trusted_trigger_cameras: []
       group_rules:
         cam01: [cam01, cam02, cam05]
-        cam02: [cam01, cam02, cam05]
         cam03: [cam03, cam04, cam05]
-        cam04: [cam03, cam04, cam05]
         cam05: [cam05, cam06]
-        cam06: [cam05, cam06]
         cam07: [cam05, cam07, cam08]
-        cam08: [cam05, cam07, cam08]
-  dead_chicken_rtmdet:
-    enabled: false
-    capability: dead_chicken_rtmdet
-    display_name: 死鸡检测-RTMDet
-    adapter: rtmdet
-    path: ../models/dead_chicken/weights/rtmdet-tiny-paired-best.onnx
-    sha256: 2ced98c56050b57aff3d05e95077116968d2b95c21a259124460484c5fef165a
-    device: ${MODEL_DEVICE:-cpu}
-    cpu_threads: 4
-    imgsz: [1280, 640]
-    conf: 0.3
-    iou: 0.65
-    format: onnx
-    labels: {0: dead_top, 1: dead_bottom}
-    profile:
-      inference: paired
-      save_strategy: group
-      paired_inputs: [[cam02, cam01], [cam04, cam03], [cam06, cam05], [cam08, cam07]]
-      trigger_classes: [dead_top, dead_bottom]
-      trusted_trigger_cameras: []
-      group_rules:
-        cam01: [cam01, cam02, cam05]
-        cam02: [cam01, cam02, cam05]
-        cam03: [cam03, cam04, cam05]
-        cam04: [cam03, cam04, cam05]
-        cam05: [cam05, cam06]
-        cam06: [cam05, cam06]
-        cam07: [cam05, cam07, cam08]
-        cam08: [cam05, cam07, cam08]
-
+      cage_gate:
+        camera: cam05
+        center_range: [0.38, 0.62]
+        min_score: 0.70
+      target_center_range: [0.38, 0.62]
+      capture_fps: 2
+      cage_period_seconds: 4.6
+      merge_gap_seconds: 7.36
 legacy_compat:
   enabled: true
   config: ../config.json
