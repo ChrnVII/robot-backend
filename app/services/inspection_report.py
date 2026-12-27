@@ -313,7 +313,7 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
     events = payload.get("events") or []
     model = payload.get("model") or {}
     gate = payload.get("cageGate") or {}
-    center_range = gate.get("centerRange") or [0.38, 0.62]
+    center_range = gate.get("centerRange") or [0.25, 0.75]
 
     # ---------------- 汇总页 ----------------
     story.append(P("巡检机器人", small))

@@ -357,7 +357,7 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     detect_cameras = list(cameras)
     cage_gate = (model_profile or {}).get('cageGate') or {}
     cage_camera = str(cage_gate.get('camera') or 'cam05')
-    cage_range = tuple(cage_gate.get('centerRange') or (0.38, 0.62))
+    cage_range = tuple(cage_gate.get('centerRange') or (0.25, 0.75))
     cage_min_score = float(cage_gate.get('minScore') or 0.70)
     target_range = tuple((model_profile or {}).get('targetCenterRange') or (0.38, 0.62))
     if cage_mode:

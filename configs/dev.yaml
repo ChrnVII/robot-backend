@@ -172,7 +172,7 @@ models:
         cam07: [cam05, cam07, cam08]
       cage_gate:
         camera: cam05
-        center_range: [0.38, 0.62]
+        center_range: [0.25, 0.75]
         min_score: 0.70
       target_center_range: [0.38, 0.62]
       capture_fps: 2

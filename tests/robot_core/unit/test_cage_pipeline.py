@@ -21,7 +21,7 @@ CAGE_PROFILE = {
                 "cam03": ["cam03", "cam04", "cam05"],
                 "cam05": ["cam05", "cam06"],
             },
-            "cage_gate": {"camera": "cam05", "center_range": [0.38, 0.62], "min_score": 0.70},
+            "cage_gate": {"camera": "cam05", "center_range": [0.25, 0.75], "min_score": 0.70},
             "target_center_range": [0.38, 0.62],
             "capture_fps": 5,
             "merge_gap_seconds": 7.36,
@@ -42,6 +42,15 @@ class CenteredRuntime:
             result={"detections": [{"label": "dead-bottom", "confidence": 0.9,
                                     "bbox_xyxy": [20, 10, 44, 30]}]},
             model_id="dead_chicken_bottom", model_version="1", model_sha256="abc", latency_ms=1)
+
+
+def test_cage_center_band_defaults_to_middle_half():
+    from app.robot_core.inspection.cage_sync import is_centered
+
+    assert is_centered(0.25)
+    assert is_centered(0.75)
+    assert not is_centered(0.249)
+    assert not is_centered(0.751)
 
 
 @pytest.fixture

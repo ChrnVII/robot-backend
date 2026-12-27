@@ -8,7 +8,7 @@ r"""笼号识别、居中判断和多路画面同步。Python 3.10+，输入为 
     if is_centered(result):
         print(result.number, result.center_x, result.score)
 
-    cfg = SyncConfig(reference_cam=5, center_range=(0.38, 0.62), max_skew_s=0.20)
+    cfg = SyncConfig(reference_cam=5, center_range=(0.25, 0.75), max_skew_s=0.20)
     for group in iter_video(r"D:\projects\Robot\datasets\死鸡检测\video", cfg):
         print(group.number_label, group.timestamp, group.missing, group.method)
         if group.is_inferred:
@@ -41,7 +41,7 @@ import numpy as np
 __all__ = ["SyncConfig", "CageReading", "SyncedCage", "recognize_number",
            "is_centered", "synchronize_frames", "iter_centered", "iter_video"]
 
-_DEFAULT_BAND = (0.38, 0.62)
+_DEFAULT_BAND = (0.25, 0.75)
 Frame = np.ndarray
 TimedFrame = tuple[float, Frame]
 

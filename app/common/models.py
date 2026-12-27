@@ -74,7 +74,7 @@ def model_profile(settings: Mapping[str, Any]) -> dict[str, Any] | None:
     cage_gate = None
     raw_gate = raw.get("cage_gate")
     if isinstance(raw_gate, Mapping):
-        gate_range = _range(raw_gate.get("center_range")) or [0.38, 0.62]
+        gate_range = _range(raw_gate.get("center_range")) or [0.25, 0.75]
         try:
             gate_score = float(raw_gate.get("min_score", 0.70))
         except (TypeError, ValueError):

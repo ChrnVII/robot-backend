@@ -29,7 +29,7 @@ class InspectionReportTest(unittest.TestCase):
             "saveStrategy": "group", "startedAt": "2026-12-24T12:00:00+08:00",
             "finishedAt": "2026-12-24T12:05:00+08:00",
             "model": {"displayName": "死鸡检测-下视角", "conf": 0.7, "imgsz": 640},
-            "cageGate": {"camera": "cam05", "centerRange": [0.38, 0.62], "minScore": 0.7},
+            "cageGate": {"camera": "cam05", "centerRange": [0.25, 0.75], "minScore": 0.7},
         }, ensure_ascii=False), encoding="utf-8")
         event_dir = self.task / "events" / "20261224-120100_cam01"
         event_dir.mkdir(parents=True)
