@@ -263,17 +263,28 @@ class PlatformStore:
             )
 
     def persist_inference_result(self, *, original_asset: Mapping[str, Any], result_asset: Optional[Mapping[str, Any]],
-                                 inference: Mapping[str, Any], detections: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
+                                 inference: Mapping[str, Any], detections: Iterable[Mapping[str, Any]],
+                                 evidence_assets: Iterable[Mapping[str, Any]] = (),
+                                 location_query: Mapping[str, Any] | None = None) -> Dict[str, Any]:
         """Atomically persist frame assets, inference metadata and normalized boxes."""
         request_id = str(inference["request_id"])
         now = utc_now()
         with self.connect() as connection:
             connection.execute("SELECT pg_advisory_xact_lock(hashtext(?))", ("inference:" + request_id,))
+            cage_id = None
+            if location_query:
+                matches = connection.execute("""SELECT cage_id FROM cages WHERE enabled=1
+                    AND coop_id=? AND row_no=? AND column_no=? AND layer_no=?""",
+                    tuple(location_query[k] for k in ("coop_id", "row_no", "column_no", "layer_no"))).fetchall()
+                if len(matches) == 1:
+                    cage_id = matches[0]["cage_id"]
             existing = connection.execute("SELECT run_id FROM inference_runs WHERE request_id=?", (request_id,)).fetchone()
             if existing is not None:
                 count = connection.execute("SELECT count(*) AS count FROM inference_detections WHERE request_id=?", (request_id,)).fetchone()["count"]
                 return {"request_id": request_id, "run_id": str(existing["run_id"]), "duplicate": True, "detection_count": int(count)}
-            assets = [original_asset] + ([result_asset] if result_asset else [])
+            assets = [original_asset, *evidence_assets] + ([result_asset] if result_asset else [])
+            if location_query:
+                assets = [dict(asset, cage_id=cage_id) for asset in assets]
             for asset in assets:
                 columns = ("asset_id", "robot_id", "task_run_id", "waypoint_id", "device_id", "media_type", "uri", "sha256", "size_bytes", "mime_type", "quality_state", "captured_at", "created_at", "cage_id")
                 connection.execute(f"INSERT INTO media_assets({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",

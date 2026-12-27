@@ -10,6 +10,8 @@ from typing import Any, Callable, Mapping
 from app.robot_core.common import new_id
 from app.robot_core.common.config import PlatformConfig
 from app.robot_core.storage.runs import InspectionRunStore
+from app.common.models import capability_profile, default_capability
+from .selection import camera_config, detection_cameras
 from . import records
 from .paths import camera_journal_path, camera_records_path, data_root, task_directory
 
@@ -105,6 +107,11 @@ class InspectionService:
                     or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
                            for char in capability)):
                 raise ValueError("invalid capability")
+        if pipeline != "passthrough":
+            values = self.config.values
+            profile = capability_profile(values, capability or default_capability(values))
+            if profile and profile.get("saveStrategy") == "group":
+                detection_cameras(profile, pipeline, camera_config(self.config, mode, camera_ids))
         task_run_id = str(request.get("task_run_id") or new_id("inspection"))
         self._validate_id(task_run_id, "task_run_id")
         with self._lock:

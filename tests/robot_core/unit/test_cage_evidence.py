@@ -47,6 +47,20 @@ class CageEvidenceTest(unittest.TestCase):
             value = 50 if cam == "cam01" else (100 if cam == "cam02" else 150)
             writer.observe(cam, _image(value), {}, tick)
 
+    def test_recover_ready_and_preserve_formatted_number(self):
+        from app.robot_core.inspection.cage_evidence import recover_staged_events
+        writer = self._writer()
+        self._observe_tick(writer, 1)
+        writer.record_hit("cam01", [{"confidence": .91, "bbox_xyxy": [10, 5, 60, 55]}],
+                          {"number": "008", "passageId": 1})
+        event, = writer.flush_all()
+        final = self.root / "events" / event
+        final.rename(final.with_name(".tmp-" + event))
+        recover_staged_events(self.root.parent)
+        assert json.loads((final / "event.json").read_text(encoding="utf8"))["cageNumber"] == "008"
+        recover_staged_events(self.root.parent)
+        assert len(json.loads((final.parent / "index.json").read_text(encoding="utf8"))) == 1
+
     def test_layer_mapping(self):
         self.assertEqual(layer_of("cam01"), "L1")
         self.assertEqual(layer_of("cam02"), "L1")

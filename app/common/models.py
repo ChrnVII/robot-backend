@@ -73,15 +73,69 @@ def model_profile(settings: Mapping[str, Any]) -> dict[str, Any] | None:
 
     cage_gate = None
     raw_gate = raw.get("cage_gate")
+    if raw_gate is not None and not isinstance(raw_gate, Mapping):
+        raise ValueError("cage_gate 必须是配置对象")
     if isinstance(raw_gate, Mapping):
-        gate_range = _range(raw_gate.get("center_range")) or [0.25, 0.75]
-        try:
-            gate_score = float(raw_gate.get("min_score", 0.70))
-        except (TypeError, ValueError):
-            gate_score = 0.70
+        detect = raw.get("detect_cameras")
+        if (strategy != "group" or inference != "single" or not isinstance(detect, list) or not detect
+                or not isinstance(raw.get("trigger_classes"), list) or not raw["trigger_classes"]
+                or any(cam not in group_rules.get(cam, []) for cam in detect)):
+            raise ValueError("笼号检测必须配置 single、group、检测相机、目标类别和对应分组")
+        gate_range = _range(raw_gate.get("center_range", [0.25, 0.75]))
+        selection = _range(raw.get("selection_center_range", [0.38, 0.62]))
+        gate_score = float(raw_gate.get("min_score", 0.70))
+        if not gate_range or not selection or not (gate_range[0] <= selection[0] < selection[1] <= gate_range[1]):
+            raise ValueError("selection_center_range 必须位于 cage_gate.center_range 内")
+        if not 0 <= gate_score <= 1 or not _range(raw.get("target_center_range", [0.38, 0.62])):
+            raise ValueError("笼号 min_score 或 target_center_range 无效")
+        if "roi" in raw_gate:
+            roi = raw_gate["roi"]
+            if not isinstance(roi, list) or len(roi) != 4 or not _range(roi[::2]) or not _range(roi[1::2]):
+                raise ValueError("cage_gate.roi 应为归一化的 [左, 上, 右, 下]")
+        for name, low, high in (("ocr_fps", 1, 30), ("max_skew_ms", 0, 1000),
+                                ("reference_timeout_ms", 100, 5000), ("fallback_fps", 0, 5),
+                                ("capture_fps", .1, 60), ("cage_period_seconds", .1, 300),
+                                ("merge_gap_seconds", .1, 300)):
+            if name in raw and (type(raw[name]) not in (int, float) or not low <= raw[name] <= high):
+                raise ValueError(f"{name} 应在 {low}～{high} 内")
+        if raw.get("reference_timeout_ms", 1000) <= raw.get("max_skew_ms", 200):
+            raise ValueError("reference_timeout_ms 必须大于 max_skew_ms")
+        strategy_name = raw.get("strategy", "auto")
+        if strategy_name not in ("auto", "review", "shadow"):
+            raise ValueError("strategy 应为 auto、review 或 shadow")
+        for name, low, high in (("max_primary_frames", 1, 2), ("buffer_budget_mb", 32, 2048),
+                                ("decision_timeout_ms", 200, 15000)):
+            if name in raw and (type(raw[name]) is not int or not low <= raw[name] <= high):
+                raise ValueError(f"{name} 应为 {low}～{high} 的整数")
+        calibration = raw.get("calibration", {})
+        if (not isinstance(calibration, Mapping) or (calibration and
+                (not isinstance(raw.get("calibration_id"), str) or not raw["calibration_id"].strip()))):
+            raise ValueError("标定参数必须具有 calibration_id")
+        for cam, item in calibration.items():
+            if cam not in set(sum(group_rules.values(), [])) or not isinstance(item, Mapping):
+                raise ValueError("标定相机不在分组内")
+            delay = item.get("delay_ms", 0)
+            if type(delay) is not int or not 0 <= delay <= 400:
+                raise ValueError("delay_ms 必须在 0～400 ms 内")
+            if "target_range" in item and not _range(item["target_range"]):
+                raise ValueError("标定目标区域无效")
+            if "verified" in item and type(item["verified"]) is not bool:
+                raise ValueError("verified 必须是布尔值")
+            columns = item.get("columns", {})
+            if not isinstance(columns, Mapping) or any(not isinstance(k, str) or not k.isascii()
+                    or not k.isdigit() or len(k) > 3 or type(v) is not int or v < 1 for k, v in columns.items()):
+                raise ValueError("columns 须将字符串标牌号映射到正整数列号")
+            if len(set(columns.values())) != len(columns):
+                raise ValueError("同层标牌不能映射到重复列号")
+            if columns and (not isinstance(item.get("coop_id"), str) or not item["coop_id"]
+                            or type(item.get("row_no")) is not int or item["row_no"] < 1):
+                raise ValueError("笼位映射需要 coop_id 和 row_no")
+        if raw.get("max_skew_ms", 200) + max((v.get("delay_ms", 0) for v in calibration.values()), default=0) >= raw.get("reference_timeout_ms", 1000):
+            raise ValueError("标定延迟与配对窗之和须小于参考超时")
         cage_gate = {
             "camera": str(raw_gate.get("camera") or "cam05"),
             "centerRange": gate_range,
+            "roi": raw_gate.get("roi"),
             "minScore": min(1.0, max(0.0, gate_score)),
         }
 
@@ -104,6 +158,21 @@ def model_profile(settings: Mapping[str, Any]) -> dict[str, Any] | None:
         "trustedTriggerCameras": [str(item) for item in (raw.get("trusted_trigger_cameras") or [])],
         "groupRules": group_rules,
         "cageGate": cage_gate,
+        **({
+            "strategy": strategy_name,
+            "calibrationId": raw.get("calibration_id"),
+            "calibration": {cam: {k: item[k] for k in ("delay_ms", "target_range", "verified", "columns",
+                                                       "coop_id", "row_no") if k in item}
+                            for cam, item in calibration.items()},
+            "maxPrimaryFrames": raw.get("max_primary_frames", 2),
+            "bufferBudgetMb": raw.get("buffer_budget_mb", 320),
+            "decisionTimeoutMs": raw.get("decision_timeout_ms", 4600),
+            "selectionCenterRange": selection,
+            "ocrFps": raw.get("ocr_fps", raw.get("capture_fps", 5)),
+            "maxSkewMs": raw.get("max_skew_ms", 200),
+            "referenceTimeoutMs": raw.get("reference_timeout_ms", 1000),
+            "fallbackFps": raw.get("fallback_fps", 0),
+        } if cage_gate else {}),
         "targetCenterRange": _range(raw.get("target_center_range")),
         "captureFps": _optional_float("capture_fps"),
         "mergeGapSeconds": _optional_float("merge_gap_seconds"),

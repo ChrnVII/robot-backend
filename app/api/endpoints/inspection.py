@@ -100,6 +100,8 @@ def get_inspection_report(folder: str):
     """直出 report.pdf（浏览器可直接预览/下载/打印）。"""
     directory = _task_folder(folder)
     path = directory / "report" / "report.pdf"
+    if (directory / "report" / ".pending").exists():
+        raise AppError("报告待更新，请重新生成", code="REPORT_PENDING", status_code=409)
     if not path.is_file():
         raise AppError("报告尚未生成", code="REPORT_NOT_FOUND", status_code=404)
     return FileResponse(path, media_type="application/pdf", filename="report.pdf")
@@ -111,12 +113,21 @@ async def update_inspection_event_cage(request: Request, folder: str, event_id: 
     directory = _task_folder(folder)
     if not event_id or "/" in event_id or "\\" in event_id or ".." in event_id:
         raise ValidationFailed("非法的事件编号")
+    number = body.get("cageNumber")
+    if type(number) not in (int, str) or type(body.get("revision", 0)) is not int:
+        raise ValidationFailed("请输入笼号和有效版本，清空时请使用空字符串")
     try:
-        event = report_service.update_event_cage(directory, event_id, str(body.get("cageNumber") or "").strip())
+        result = await asyncio.to_thread(
+            report_service.correct_and_report, directory, event_id, str(number).strip(),
+            body.get("revision", 0), reason=str(body.get("reason") or "")[:256],
+            operator=str(getattr(request.state, "user_id", "") or ""))
+    except report_service.CageConflict as error:
+        raise AppError(str(error), code="CAGE_REVISION_CONFLICT", status_code=409) from error
+    except ValueError as error:
+        raise ValidationFailed(str(error)) from error
     except FileNotFoundError as error:
         raise AppError("事件不存在", code="NOT_FOUND", status_code=404) from error
-    await asyncio.to_thread(report_service.build_report, directory, ocr=False)
-    return ok({"event": event}, trace_of(request))
+    return ok(result, trace_of(request))
 
 
 @router.get("/inspections/{task_run_id}", tags=["inspection"])

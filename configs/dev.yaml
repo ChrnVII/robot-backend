@@ -174,7 +174,20 @@ models:
         camera: cam05
         center_range: [0.25, 0.75]
         min_score: 0.70
+      # 观察区内先积累读数，进入选帧区后每次经过每层最多提交两帧。
+      # review 仅留候选，shadow 仅记录决策，auto 自动确认读号。物理笼位还需逐层标定。
+      strategy: auto
+      max_primary_frames: 2
+      buffer_budget_mb: 320
+      decision_timeout_ms: 4600
+      calibration_id: null
+      calibration: {}
+      selection_center_range: [0.38, 0.62]
       target_center_range: [0.38, 0.62]
+      ocr_fps: 5
+      max_skew_ms: 200
+      reference_timeout_ms: 600
+      fallback_fps: 1  # 编号路失效时限频检测，事件待核实
       capture_fps: 2
       cage_period_seconds: 4.6
       merge_gap_seconds: 7.36

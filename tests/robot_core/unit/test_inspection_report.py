@@ -92,6 +92,38 @@ class InspectionReportTest(unittest.TestCase):
         self.assertEqual(payload["events"][0]["cageNumberSource"], "manual")
         self.assertGreater((self.task / "report" / "report.pdf").stat().st_size, 1000)
 
+    def test_revision_conflict_and_report_retry(self):
+        from unittest.mock import patch
+        event_id = "20261224-120100_cam01"
+        with patch.object(report, "_write_pdf", side_effect=OSError("full")):
+            saved = report.correct_and_report(self.task, event_id, "0", 0, operator="test")
+        self.assertTrue(saved["reportPending"])
+        self.assertTrue((self.task / "report" / ".pending").exists())
+        with self.assertRaises(report.CageConflict):
+            report.correct_and_report(self.task, event_id, "21", 0)
+        payload = report.build_report(self.task)
+        self.assertFalse((self.task / "report" / ".pending").exists())
+        self.assertEqual(payload["events"][0]["cageNumber"], "0")
+        self.assertEqual(payload["summary"]["manual"], 1)
+        saved = report.correct_and_report(self.task, event_id, "", 1)
+        self.assertEqual(saved["summary"]["pending"], 1)
+        self.assertEqual(saved["event"]["corrections"][0]["before"], 10)
+        self.assertEqual(saved["event"]["revision"], 2)
+
+    def test_parallel_corrections_have_one_winner(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def submit(value):
+            try:
+                report.correct_and_report(self.task, "20261224-120100_cam01", value, 0)
+                return True
+            except report.CageConflict:
+                return False
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(submit, ["9", "12"])), 1)
+        self.assertEqual(report.list_events(self.task)[0]["revision"], 1)
+
     def test_resolve_rejects_traversal(self):
         with self.assertRaises(ValueError):
             report.resolve_task_folder(self.root, "../etc")

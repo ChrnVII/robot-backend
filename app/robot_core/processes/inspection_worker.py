@@ -5,6 +5,8 @@ import asyncio
 from app.contracts import InspectionRequestWire, Op
 from app.robot_core.common.config import load_config
 from app.robot_core.inspection import InspectionService
+from app.robot_core.inspection.cage_evidence import recover_registrations, recover_staged_events
+from app.robot_core.inspection.paths import data_root
 from app.ipc import JsonSocketServer
 from app.robot_core.storage import PlatformStore
 from app.robot_core.storage.runs import InspectionRunStore
@@ -29,6 +31,9 @@ class PerceptionWorker:
         self.preview = InspectionPreview()
         self.sensor = build_service(config, self.store, self.cameras)
         self.inspection = InspectionService(config, self._run, InspectionRunStore(self.store))
+        if initialize:
+            recover_staged_events(data_root(config) / "cams")
+            recover_registrations(data_root(config) / "cams", self._persist)
 
     def _run(self, config, **kwargs):
         if kwargs.get("pipeline") in {"inference", "frames"} and self.runtime is None:

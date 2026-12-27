@@ -26,6 +26,7 @@ dependencies = [
     "ultralytics>=8.3,<9",
     # ---- 巡检报告 PDF 生成（reportlab 自带中文 CID 字体 STSong-Light）----
     "reportlab>=4,<6",
+    "filelock>=3.13,<4",
     # ---- 测试 ----
     "pytest>=8,<9",
     "pytest-asyncio>=0.24",

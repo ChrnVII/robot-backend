@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from threading import RLock
+from filelock import FileLock
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
@@ -79,7 +82,8 @@ def list_tasks(cams_root: Path) -> list[dict[str, Any]]:
             "startedAt": manifest.get("startedAt"),
             "finishedAt": manifest.get("finishedAt") or directory.name.split("-", 1)[0],
             "events": event_count,
-            "hasReport": (directory / "report" / "report.pdf").is_file(),
+            "hasReport": (directory / "report" / "report.pdf").is_file()
+                         and not (directory / "report" / ".pending").exists(),
             "mtime": directory.stat().st_mtime,
         })
     return items
@@ -105,22 +109,110 @@ def list_events(directory: Path) -> list[dict[str, Any]]:
     return events
 
 
-def update_event_cage(directory: Path, event_id: str, cage_number: str) -> dict[str, Any]:
-    event_dir = directory / "events" / str(event_id)
-    if not (event_dir / "event.json").is_file():
-        raise FileNotFoundError("事件不存在")
-    payload = _read_json(event_dir / "event.json", {}) or {}
-    payload["cageNumber"] = cage_number or None
-    payload["cageNumberSource"] = "manual" if cage_number else None
-    (event_dir / "event.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    index_path = directory / "events" / "index.json"
-    index = _read_json(index_path, []) or []
-    if isinstance(index, list):
-        for item in index:
-            if isinstance(item, dict) and str(item.get("eventId")) == str(event_id):
-                item["cageNumber"] = cage_number or None
-        index_path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
-    return payload
+_report_lock = RLock()
+
+
+def _task_lock(directory):
+    return FileLock(str(Path(directory) / ".report.lock"), timeout=60, is_singleton=True)
+
+
+def get_location_engine():
+    from app.db.database import get_engine
+    return get_engine()
+
+
+def sync_location(directory, event):
+    """Update only the published assets of this event, from the locked task profile."""
+    if not event.get("taskRunId") or not event.get("calibrationId"):
+        return
+    from sqlalchemy import text
+    manifest = _read_json(directory / "task.json", {})
+    profile = manifest.get("profile") or {}
+    camera = event["triggerCameras"][0]
+    view = profile.get("calibration", {}).get(camera, {})
+    column = view.get("columns", {}).get(str(event.get("cageNumber")))
+    cage_id = None
+    if event["taskRunId"] != manifest.get("taskRunId") or profile.get("calibrationId") != event["calibrationId"]:
+        raise ValueError("任务或标定版本与事件不一致")
+    with get_location_engine().begin() as conn:
+        if (column and view.get("verified") and profile.get("calibrationId") == event["calibrationId"]
+                and event["taskRunId"] == manifest.get("taskRunId")):
+            rows = conn.execute(text("""SELECT cage_id FROM cages WHERE enabled=1 AND coop_id=:coop
+                AND row_no=:row AND column_no=:col AND layer_no=:layer"""),
+                dict(coop=view["coop_id"], row=view["row_no"], col=column, layer=int(event["layer"][1:]))).all()
+            if len(rows) == 1:
+                cage_id = rows[0][0]
+        conn.execute(text("""UPDATE media_assets SET cage_id=:cage WHERE task_run_id=:task
+            AND waypoint_id=:event"""), dict(cage=cage_id, task=event["taskRunId"], event=event["eventId"]))
+    event.update(cageId=cage_id, locationStatus="resolved" if cage_id else "unresolved")
+
+
+
+class CageConflict(ValueError):
+    pass
+
+
+def _write_json(path, value):
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def update_event_cage(directory: Path, event_id: str, cage_number: str, revision: int = 0,
+                      *, reason: str = "", operator: str = "") -> dict[str, Any]:
+    if not event_id or Path(event_id).name != event_id or event_id in {".", ".."}:
+        raise ValueError("非法的事件编号")
+    if cage_number and not re.fullmatch(r"[0-9]{1,3}", cage_number):
+        raise ValueError("笼号须为一至三位数字")
+    path = directory / "events" / event_id / "event.json"
+    with _report_lock, _task_lock(directory):
+        if not path.is_file() or path.resolve().parent.parent != (directory / "events").resolve():
+            raise FileNotFoundError("事件不存在")
+        payload = _read_json(path)
+        if not isinstance(payload, dict) or payload.get("eventId", event_id) != event_id:
+            raise ValueError("事件文件损坏，已停止校正")
+        if type(revision) is not int or revision != payload.get("revision", 0):
+            raise CageConflict("笼号已被其他人修改，请重新生成报告后核对草稿")
+        payload.setdefault("corrections", []).append({
+            "before": payload.get("cageNumber"), "after": cage_number or None,
+            "previousSource": payload.get("cageNumberSource"), "previousReason": payload.get("reviewReason"),
+            "revision": revision + 1, "at": datetime.now(TZ).isoformat(timespec="seconds"),
+            "reason": reason, "operator": operator or None,
+        })
+        payload.pop("locationQuery", None)
+        payload.update(cageNumber=cage_number or None, revision=revision + 1,
+                       cageNumberSource="manual" if cage_number else "pending",
+                       confirmation="manual" if cage_number else None, cageId=None, locationStatus="unresolved",
+                       reviewReason=None if cage_number else "manual_clear")
+        report_dir = directory / "report"
+        report_dir.mkdir(exist_ok=True)
+        (report_dir / ".pending").touch()
+        if payload.get("calibrationId"):
+            payload["locationStatus"] = "pending"
+        _write_json(path, payload)
+        try:
+            _rebuild_index(directory, list_events(directory))
+        except OSError:
+            logger.exception("校正已保存，索引待重建")
+        return payload
+
+
+def _rebuild_index(directory, events):
+    fields = ("eventId", "time", "layer", "layerLabel", "triggerCameras", "savedCameras",
+              "missingCameras", "images", "cageNumber", "cageNumberSource", "revision", "cageId", "locationStatus")
+    _write_json(directory / "events" / "index.json", [{k: e.get(k) for k in fields} for e in events])
+
+
+def correct_and_report(directory, *args, **kwargs):
+    with _report_lock, _task_lock(directory):
+        event = update_event_cage(directory, *args, **kwargs)
+        try:
+            payload = build_report(directory)
+        except Exception:
+            logger.exception("校正已保存，报告待更新")
+            return {"event": event, "reportPending": True}
+        event = next(e for e in payload["events"] if e["eventId"] == event["eventId"])
+        return {"event": event, "summary": payload["summary"], "reportPending": False}
 
 
 # ------------------------------------------------------------------ 统计
@@ -183,9 +275,29 @@ def report_pdf_path(directory: Path) -> Path:
 
 def build_report(directory: Path, *, ocr: bool = True) -> dict[str, Any]:
     """读取任务目录，生成 report/report.pdf + report/report.json。ocr 参数保留兼容，已不使用。"""
-    directory = Path(directory)
+    with _report_lock, _task_lock(directory):
+        return _build_report(Path(directory))
+
+
+def _build_report(directory):
     manifest = _read_json(directory / "task.json", {}) or {}
-    events = [_prepare_event(event) for event in list_events(directory)]
+    events = list_events(directory)
+    location_changed = False
+    for event in events:
+        if event.get("locationStatus") == "pending":
+            path = directory / "events" / event["eventId"] / "event.json"
+            if path.resolve().parent.parent != (directory / "events").resolve():
+                raise ValueError("无效事件路径")
+            if (path.parent / ".registration.json").exists():
+                continue
+            try:
+                sync_location(directory, event)
+            except Exception:
+                logger.exception("笼位同步失败，保留待核实事件 %s", event["eventId"])
+                continue
+            _write_json(path, event)
+            location_changed = True
+    events = [_prepare_event(event) for event in events]
     stats = _camera_stats(directory)
     missing_rows: list[dict[str, str]] = []
     by_layer = {layer: 0 for layer in LAYER_LABELS}
@@ -208,11 +320,25 @@ def build_report(directory: Path, *, ocr: bool = True) -> dict[str, Any]:
                 })
 
     generated_at = datetime.now(TZ).isoformat(timespec="seconds")
-    cages = sorted({str(e["cageNumber"]) for e in events if e.get("cageNumber")})
+    numbered = [e for e in events if e.get("cageNumber") not in (None, "")]
+    cages = sorted({str(e["cageNumber"]) for e in numbered})
+    processed = manifest.get("processed", sum(row["processed"] for row in stats.values()))
     summary = {
         "events": len(events),
-        "eventsWithCage": sum(1 for e in events if e.get("cageNumber")),
-        "pending": sum(1 for e in events if not e.get("cageNumber")),
+        "eventsWithCage": len(numbered),
+        "pending": len(events) - len(numbered),
+        "manual": sum(e.get("cageNumberSource") == "manual" for e in numbered),
+        "automatic": sum(e.get("confirmation") == "multi_frame" for e in numbered),
+        "unresolved": sum(not e.get("cageId") for e in events),
+        "pendingLocations": sum(e.get("locationStatus") == "pending" for e in events),
+        "imagesSkipped": manifest.get("imagesSkipped", 0),
+        "streamGaps": manifest.get("streamGaps", {}),
+        "uncoveredCameras": manifest.get("uncoveredCameras", []),
+        "eventSaveErrors": manifest.get("eventSaveErrors", 0),
+        "registerErrors": manifest.get("registerErrors", 0),
+        "strategy": (manifest.get("profile") or {}).get("strategy"),
+        "processed": processed, "state": manifest.get("state"),
+        "fallbackFrames": manifest.get("fallbackFrames", 0), "missingPairs": manifest.get("missingPairs", 0),
         "missing": len(missing_rows),
         "cages": cages,
         "byLayer": by_layer,
@@ -228,6 +354,8 @@ def build_report(directory: Path, *, ocr: bool = True) -> dict[str, Any]:
         "startedAt": manifest.get("startedAt"),
         "finishedAt": manifest.get("finishedAt"),
         "generatedAt": generated_at,
+        **{k: manifest.get(k) for k in ("profile", "selectionCenterRange", "targetCenterRange",
+                                        "detectCameras", "captureFps")},
         "summary": summary,
         "cameraStats": stats,
         "missing": missing_rows,
@@ -235,8 +363,15 @@ def build_report(directory: Path, *, ocr: bool = True) -> dict[str, Any]:
     }
     report_dir = directory / "report"
     report_dir.mkdir(parents=True, exist_ok=True)
-    (report_dir / "report.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    _write_pdf(payload, directory, report_dir / "report.pdf")
+    pdf = report_dir / "report.tmp.pdf"
+    _write_pdf(payload, directory, pdf)
+    marker = report_dir / ".pending"
+    if marker.exists() or location_changed:
+        _rebuild_index(directory, events)
+    marker.touch()
+    _write_json(report_dir / "report.json", payload)
+    pdf.replace(report_dir / "report.pdf")
+    marker.unlink()
     return payload
 
 
@@ -313,7 +448,12 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
     events = payload.get("events") or []
     model = payload.get("model") or {}
     gate = payload.get("cageGate") or {}
-    center_range = gate.get("centerRange") or [0.25, 0.75]
+    profile = payload.get("profile") or {}
+
+    def band(value):
+        if isinstance(value, (list, tuple)) and len(value) == 2:
+            return f"{value[0]:.1%}～{value[1]:.1%}"
+        return "未记录"
 
     # ---------------- 汇总页 ----------------
     story.append(P("巡检机器人", small))
@@ -321,7 +461,8 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
     story.append(P("下视角专项 / 整段巡检 · 模型疑似结果，需人工复核", small))
     story.append(Spacer(1, 4 * mm))
     story.append(P("疑似死鸡位置汇总", h2))
-    mode_line = (f"cam1/3/5/7 检测，cam5 编号，框中心 {center_range[0]:.0%}～{center_range[1]:.0%}")
+    mode_line = (f"观察 {band(gate.get('centerRange'))}　选帧 {band(payload.get('selectionCenterRange'))}"
+                 f"　目标框 {band(payload.get('targetCenterRange'))}")
     meta_lines = [
         f"采集批次：{esc(payload.get('folder'))}　{mode_line}",
         f"检测模型：{esc(model.get('displayName') or payload.get('capability') or '—')}　"
@@ -391,11 +532,20 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
     story.append(pos_table)
     story.append(Spacer(1, 3 * mm))
 
-    scope = (f"统计口径：{esc(model.get('displayName') or payload.get('capability') or '—')} / "
-             f"输入长边 {esc(model.get('imgsz') or '—')} px / 2 帧/秒 / 触发阈值 "
-             f"{float(model.get('conf') or 0):.2f} / 同层同笼连续命中合并（允许间隔 7.36 秒）。"
-             f"cam5 编号中心在画宽 {center_range[0]:.1%} 至 {center_range[1]:.1%} 且目标框中心同范围时才检测；"
-             f"事件数不代表确认死亡只数。")
+    coverage = "未检测或缺少处理记录" if not summary["processed"] else f"已处理 {summary['processed']} 帧"
+    if summary.get("strategy") == "shadow":
+        coverage += "（旁路记录，不生成正式事件）"
+    scope = (f"{coverage}，未覆盖通道 {esc('、'.join(summary['uncoveredCameras']) or '无记录')}，"
+             f"保存失败 {summary['eventSaveErrors']}，登记失败 {summary['registerErrors']}，备用检测提交 {summary['fallbackFrames']} 帧，缺配 {summary['missingPairs']} 次。"
+             f"检测相机 {esc('、'.join(payload.get('detectCameras') or []) or '未记录')}，"
+             f"编号相机 {esc(gate.get('camera') or '未记录')}，"
+             f"配置采样 {esc(payload.get('captureFps') or '未记录')} 帧/秒，"
+             f"读号 {esc(profile.get('ocrFps') or '未记录')} 帧/秒，"
+             f"合并间隔 {esc(profile.get('mergeGapSeconds') or '未记录')} 秒。"
+             f"跳过保存 {summary['imagesSkipped']}，断流区间 {sum(summary['streamGaps'].values())} 段，"
+             f"笼位同步待重试 {summary['pendingLocations']}。"
+             f"多帧确认 {summary['automatic']}，人工确认 {summary['manual']}，编号待核实 {summary['pending']}，"
+             f"位置待核实 {summary['unresolved']}。事件数不代表确认死亡只数。")
     story.append(P(scope, small))
     story.append(Spacer(1, 4 * mm))
 
@@ -442,7 +592,12 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
         cage_text = f"{esc(cage)}号笼" if cage not in (None, "") else "待核实"
         story.append(P(f"#{index:03d}　{esc(layer_label)}　{cage_text}", title))
         trigger = "、".join(event.get("triggerCameras") or []) or "—"
-        method = "居中识别" if event.get("cageNumber") else "编号待核实"
+        method = ("编号待核实" if cage in (None, "") else "人工校正" if event.get("cageNumberSource") == "manual"
+                  else "多帧确认" if event.get("confirmation") == "multi_frame" else "历史识别")
+        if not event.get("cageId"):
+            method += " · 位置待核实"
+        else:
+            method += " · 笼位 " + str(event["cageId"])
         story.append(P(f"{esc(method)} · 取证 {esc(fmt_time(event.get('time')))} · 触发 {esc(trigger)} · "
                        f"合并命中 {event.get('mergedHits') or 1} 次 · 最高分 {esc(fmt_score(event.get('maxScore')))}",
                        small))
@@ -487,9 +642,28 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
         story.append(grid)
         story.append(Spacer(1, 3 * mm))
 
-        cage_filename = images.get(cage_cam) if isinstance(images, Mapping) else None
+        cage_filename = event.get("cageImage") or images.get(cage_cam)
         cage_flow = add_image(event_dir / str(cage_filename), 360, 230) if cage_filename else None
         if cage_flow is not None:
+            span = event.get("referenceSpan")
+            if span and len(span) == 2:
+                try:
+                    from io import BytesIO
+                    from PIL import Image as Raster
+                    source = event_dir / str(cage_filename)
+                    if source.resolve().parent != event_dir.resolve():
+                        raise ValueError("无效图片")
+                    with Raster.open(source) as raw:
+                        roi = (payload.get("cageGate") or {}).get("roi") or [0, 0, 1, .26]
+                        crop = raw.crop((max(0, int(span[0])-16), int(roi[1]*raw.height),
+                                         min(raw.width, int(span[1])+16), int(roi[3]*raw.height)))
+                        buf = BytesIO()
+                        crop.save(buf, format="PNG")
+                        buf.seek(0)
+                        scale = min(210 / crop.width, 76 / crop.height)
+                        story.append(Image(buf, crop.width * scale, crop.height * scale))
+                except (OSError, ValueError, TypeError, ZeroDivisionError):
+                    logger.warning("编号局部图不可用 %s", event.get("eventId"))
             story.append(P(f"{esc(cage_cam)} 同步笼号画面（{esc(cage_text)}）", small))
             story.append(Spacer(1, 1.5 * mm))
             story.append(cage_flow)

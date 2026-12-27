@@ -87,10 +87,14 @@ class SyncConfig:
 @dataclass(frozen=True)
 class CageReading:
     """单帧读数。center_x 为横向中心比例，span_px 为原图左右像素边界。"""
-    number: int
+    number: int | str
     center_x: float
     score: float
     span_px: tuple[int, int]
+    margin: float = 1.0
+    alternatives: tuple[CageReading, ...] = ()
+    clipped: bool = False
+    weak_prefix: str | None = None
 
 
 @dataclass
@@ -145,7 +149,7 @@ def _image(source):
 
 
 def recognize_number(image: Frame | str | Path | Mapping[int, Frame],
-                     reference_cam: int = 5, *, min_score: float = 0.70) -> CageReading | None:
+                     reference_cam: int = 5, *, min_score: float = 0.70, roi=None, preserve_zeros=False) -> CageReading | None:
     """识别路径、单张图或 {相机号: 画面} 中的红色编号。缺少参考路或无可靠编号返回 None。
 
     也接受从原始 1280×720 画面上沿直接截取的宽条图。此时中心比例相对裁剪图；
@@ -169,14 +173,38 @@ def recognize_number(image: Frame | str | Path | Mapping[int, Frame],
         im = cv2.copyMakeBorder(im, 0, 0, offset, 1280-im.shape[1]-offset, cv2.BORDER_CONSTANT)
     elif im.shape[:2] != (720, 1280):
         im = cv2.resize(im, (1280, 720))
-    result = _read(im[:240])
-    if not result:
+    x0, y0, x1, y1 = (0, 0, 1280, 182)
+    if roi is not None:
+        x0, y0, x1, y1 = [round(v * size) for v, size in zip(roi, (1280, 720, 1280, 720))]
+    region = im[y0:y1, x0:x1]
+    if not region.size:
         return None
-    number, score, left, right = result
-    if not number or score < min_score:
+    candidates = []
+    weak = None
+    for number, score, left, right, margin in _read_groups(region):
+        if score < min_score or (isinstance(number, str) and not preserve_zeros):
+            continue
+        # A faint leading digit can disappear completely at the normal threshold.
+        # A second segmentation is a veto, never a second vote for this frame.
+        weak_prefix = None
+        if len(str(number)) < 3:
+            if weak is None:
+                weak = list(_read_groups(region, red_min=7))
+            for code, confidence, x0w, x1w, separation in weak:
+                if (confidence >= min_score and separation >= .015 and abs(x1w-right) <= 8
+                        and 8 < left-x0w <= 180 and len(str(code)) > len(str(number))
+                        and str(code).endswith(str(number))):
+                    weak_prefix = str(code)
+                    break
+        clipped = left < 15 or right > region.shape[1] - 15
+        left, right = left+x0-offset, right+x0-offset
+        x = (left+right)*.5/(width*scale)
+        candidates.append(CageReading(number, x, score, (round(left/scale), round(right/scale)), margin, clipped=clipped,
+                                      weak_prefix=weak_prefix))
+    if not candidates:
         return None
-    x = ((left+right)*.5-offset)/(width*scale)
-    return CageReading(number, x, score, (round((left-offset)/scale), round((right-offset)/scale)))
+    candidates.sort(key=lambda r: abs(r.center_x - .5))
+    return replace(candidates[0], alternatives=tuple(candidates[1:]))
 
 
 def _align(frames, timestamps, cfg, reading):
@@ -677,9 +705,9 @@ def _templates():
 
 
 # cam5 上沿红色手写数字。字模从本次录像中按单个数字标注，包含上沿截断的样本。
-def _glyphs(im):
-    b,g,r = cv2.split(cv2.GaussianBlur(im[:182], (7,7), 0))
-    mask = ((cv2.subtract(r,g) >= 11) & (cv2.subtract(b,r) < 18)).astype(np.uint8)
+def _glyphs(im, red_min=11):
+    b,g,r = cv2.split(cv2.GaussianBlur(im, (7,7), 0))
+    mask = ((cv2.subtract(r,g) >= red_min) & (cv2.subtract(b,r) < 18)).astype(np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((4,4),np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((11,7),np.uint8))
     _,_,stats,_ = cv2.connectedComponentsWithStats(mask)
@@ -709,27 +737,23 @@ def _glyphs(im):
 
 
 
-def _read(im):
+def _read_groups(im, red_min=11):
     labels, aspects, bank = _templates()
     parts = []
-    for x,end,ar,m in _glyphs(im):
-        if x < 15 or end > 1265:
-            continue
+    for x,end,ar,m in _glyphs(im, red_min):
         if not parts or x-parts[-1][-1][1] > 108:
             parts.append([])
         parts[-1].append((x,end,ar,m))
-    if not parts:
-        return None
-    digits = min(parts, key=lambda a: abs(a[0][0]+a[-1][1]-1280))
-    if len(digits) > 3:
-        return None
-    code = ""
-    quality = 1.
-    for x,end,ar,m in digits:
-        vec = m.ravel().astype(np.float32)
-        sims = (bank * vec).sum(1) / max(1,np.linalg.norm(vec))
-        sims -= np.minimum(.45, .25*np.abs(np.log(aspects/ar)))
-        k = sims.argmax()
-        code += str(labels[k])
-        quality = min(quality,float(sims[k]))
-    return int(code), round(quality,3), digits[0][0], digits[-1][1]
+    for digits in parts:
+        if len(digits) > 3:
+            continue
+        code, quality, margin = "", 1., 1.
+        for _, _, ar, m in digits:
+            vec = m.ravel().astype(np.float32)
+            sims = (bank * vec).sum(1) / max(1,np.linalg.norm(vec))
+            sims -= np.minimum(.45, .25*np.abs(np.log(aspects/ar)))
+            k = sims.argmax()
+            code += str(labels[k])
+            quality = min(quality, float(sims[k]))
+            margin = min(margin, float(sims[k] - sims[labels != labels[k]].max()))
+        yield (code if code.startswith("0") else int(code)), round(quality, 3), digits[0][0], digits[-1][1], round(margin, 4)
