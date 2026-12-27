@@ -13,7 +13,7 @@ from app.common.dburl import require_postgres_url
 #: 这个常量是「生产不开自动迁移」时的唯一校验依据：写成旧值会让 check_database()
 #: 在库已经升到新版本时反过来判定版本不匹配，直接拒绝启动。
 #: 新增迁移时同步改这里，否则 ROBOT_AUTO_MIGRATE=false 的部署起不来。
-HEAD_REVISION = "0004_alert_type"
+HEAD_REVISION = "0005_media_metadata"
 
 
 def check_database(target: Engine | str) -> None:
