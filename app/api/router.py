@@ -13,6 +13,7 @@ from app.api.endpoints import (
     audio,
     auth,
     cameras,
+    chassis,
     cloud_link,
     control,
     inspection,
@@ -41,6 +42,7 @@ protected.include_router(workbench.router, tags=["workbench"])
 protected.include_router(missions.router, tags=["missions"])
 protected.include_router(alerts.router, tags=["alerts"])
 protected.include_router(cloud_link.router, tags=["cloud-link"])
+protected.include_router(chassis.router, tags=["chassis"])
 api_router.include_router(protected, dependencies=[Depends(require_authentication)])
 
 root_router = APIRouter()
