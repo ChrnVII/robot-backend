@@ -396,6 +396,11 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     processed_counts = dict.fromkeys(cameras, 0)
     last_counts = {}
     next_detection = dict.fromkeys(cameras, 0.0)
+    # Each distinct centered cage number gets at most two submitted inference
+    # frames per eligible camera. Keep this separate from preview sampling.
+    cage_active_number: int | None = None
+    cage_active_reading: dict[str, Any] | None = None
+    cage_frames_remaining = dict.fromkeys(cameras, 0)
     stale_frames = dict.fromkeys(cameras, 0)
     inference_failures = dict.fromkeys(cameras, 0)
     stalled_since = {}
@@ -499,6 +504,7 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
 
     def run_cage_tick(now, max_frames):
         """下视角死鸡：cam05 笼号居中才推理，仅奇数 cam 推理，按 (层,笼号) 合并落盘。"""
+        nonlocal cage_active_number, cage_active_reading
         consumed_any = False
         due = [key for key in active if now >= next_detection[key]]
         due.sort(key=lambda key: next_detection[key])
@@ -530,6 +536,7 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
 
         gate_reading = None
         if taken:
+            gate_sampled = cage_camera in taken
             if cage_camera in taken:
                 reading = recognize_cage_number(taken[cage_camera][0], min_score=cage_min_score)
                 if (reading is not None and cage_is_centered(reading, cage_range)
@@ -537,20 +544,38 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                     gate_reading = {'number': int(reading.number),
                                     'centerX': round(float(reading.center_x), 4),
                                     'score': round(float(reading.score), 4)}
-            status['cage'] = {'centered': gate_reading is not None, **(gate_reading or {})}
+            if gate_sampled:
+                if gate_reading is None:
+                    cage_active_number = None
+                    cage_active_reading = None
+                    for camera_id in detect_cameras:
+                        cage_frames_remaining[camera_id] = 0
+                elif gate_reading['number'] != cage_active_number:
+                    cage_active_number = gate_reading['number']
+                    cage_active_reading = dict(gate_reading)
+                    for camera_id in detect_cameras:
+                        cage_frames_remaining[camera_id] = 2
+                else:
+                    cage_active_reading = dict(gate_reading)
+                status['cage'] = {'centered': gate_reading is not None, **(gate_reading or {})}
             # 未进入推理的相机（偶数 cam、未居中时的奇数 cam）：只写预览与快照，不推理
-            infer_set = set(detect_cameras) if gate_reading is not None else set()
+            infer_set = {camera_id for camera_id in detect_cameras
+                         if cage_frames_remaining[camera_id] > 0}
             for key, (image, timing, pts) in taken.items():
                 if key in infer_set:
                     continue
                 evidence.write_live(key, image, {})
                 evidence.observe(key, image, {}, counts[key])
                 last_counts[key] = {}
-            if gate_reading is not None:
+            if infer_set:
                 batch = [(key, image, timing, pts) for key, (image, timing, pts) in taken.items()
                          if key in infer_set]
                 batch = batch[:batch_size]
                 if batch:
+                    # Count submitted frames, including failed inference responses,
+                    # so a model error cannot silently exceed the per-camera cap.
+                    for key, _, _, _ in batch:
+                        cage_frames_remaining[key] -= 1
                     requests = [InferenceRequest(capability=capability,
                                                  asset_id=f'{key}-{counts[key]}',
                                                  task_run_id=task_run_id,
@@ -590,7 +615,7 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                         if dets:
                             hits.append((key, dets))
                     for key, dets in hits:
-                        evidence.record_hit(key, dets, gate_reading, now=time.monotonic())
+                        evidence.record_hit(key, dets, cage_active_reading, now=time.monotonic())
         try:
             created = evidence.flush_expired(time.monotonic())
             if created:

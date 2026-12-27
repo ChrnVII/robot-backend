@@ -73,8 +73,9 @@ def test_centered_cage_runs_odd_cameras_and_saves_group(tmp_path, monkeypatch, c
         assert result["camera_stats"][cam]["processed"] == 0
     for cam in ("cam01", "cam03", "cam05"):
         assert result["camera_stats"][cam]["detect"] is True
+        assert result["camera_stats"][cam]["processed"] == 2
     # 只有奇数 cam 送到模型
-    assert runtime.calls > 0
+    assert runtime.calls == 6
     events_root = tmp_path / "result" / "events"
     dirs = sorted(p for p in events_root.iterdir() if p.is_dir() and not p.name.startswith("."))
     assert dirs, "应生成成组事件"
