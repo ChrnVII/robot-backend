@@ -108,7 +108,8 @@ def recover_staged_events(root: Path):
                 rows = json.loads(index.read_text(encoding="utf8")) if index.exists() else []
                 if not any(row.get("eventId") == data["eventId"] for row in rows):
                     rows.append({k: data.get(k) for k in ("eventId", "time", "layer", "layerLabel",
-                                 "triggerCameras", "savedCameras", "missingCameras", "images", "cageNumber")})
+                                 "triggerCameras", "savedCameras", "missingCameras", "images", "cageNumber",
+                                 "rowNo", "rowStatus", "rowReviewReason", "rowCapturedAtUtc", "rowSampledAtUtc")})
                     _write_atomic(index, json.dumps(rows, ensure_ascii=False).encode("utf8"))
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             logger.exception("无法恢复暂存证据 %s", stage)
@@ -493,6 +494,18 @@ class CageEvidenceWriter:
                 "frameIds": frame_ids,
                 "cageNumber": number,
                 "cageNumberSource": "ocr_centered" if number else "pending",
+                "rowNo": candidate.reading.get("rowNo") if candidate.reading.get("rowStatus") == "ok" else None,
+                "rowStatus": candidate.reading.get("rowStatus") or "unverified",
+                "rowReviewReason": candidate.reading.get("rowReviewReason") or (
+                    None if candidate.reading.get("rowStatus") == "ok" else "row_not_sampled"),
+                "rowKind": candidate.reading.get("rowKind"),
+                "rowFromCard": candidate.reading.get("rowFromCard"),
+                "rowToCard": candidate.reading.get("rowToCard"),
+                "rowMissionId": candidate.reading.get("rowMissionId"),
+                "rowMissionStepNumber": candidate.reading.get("rowMissionStepNumber"),
+                "rowCapturedAtUtc": candidate.reading.get("rowCapturedAtUtc"),
+                "rowSampledAtUtc": candidate.reading.get("rowSampledAtUtc"),
+                "rowSampledOffsetMs": candidate.reading.get("rowSampledOffsetMs"),
                 "cageCenterX": candidate.reading.get("centerX"),
                 "cageScore": candidate.reading.get("score"),
                 "views": self._views(trigger, saved_cameras),
@@ -545,6 +558,11 @@ class CageEvidenceWriter:
             "missingCameras": event_payload["missingCameras"],
             "images": event_payload["images"],
             "cageNumber": event_payload.get("cageNumber"),
+            "rowNo": event_payload.get("rowNo"),
+            "rowStatus": event_payload.get("rowStatus"),
+            "rowReviewReason": event_payload.get("rowReviewReason"),
+            "rowCapturedAtUtc": event_payload.get("rowCapturedAtUtc"),
+            "rowSampledAtUtc": event_payload.get("rowSampledAtUtc"),
             "layerLabel": event_payload.get("layerLabel"),
         })
         _write_atomic(path, json.dumps(current, ensure_ascii=False, indent=2).encode("utf-8"))

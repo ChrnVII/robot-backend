@@ -199,7 +199,9 @@ def update_event_cage(directory: Path, event_id: str, cage_number: str, revision
 
 def _rebuild_index(directory, events):
     fields = ("eventId", "time", "layer", "layerLabel", "triggerCameras", "savedCameras",
-              "missingCameras", "images", "cageNumber", "cageNumberSource", "revision", "cageId", "locationStatus")
+              "missingCameras", "images", "cageNumber", "cageNumberSource", "revision", "cageId", "locationStatus",
+              "rowNo", "rowStatus", "rowReviewReason", "rowKind", "rowFromCard", "rowToCard",
+              "rowMissionId", "rowMissionStepNumber", "rowCapturedAtUtc", "rowSampledAtUtc", "rowSampledOffsetMs")
     _write_json(directory / "events" / "index.json", [{k: e.get(k) for k in fields} for e in events])
 
 
@@ -255,6 +257,15 @@ def _prepare_event(event: dict[str, Any]) -> dict[str, Any]:
     event["layer"] = layer
     event["layerLabel"] = str(event.get("layerLabel") or LAYER_LABELS.get(layer, layer))
     event["views"] = _views_of(event)
+    row = event.get("rowNo")
+    row_is_valid = isinstance(row, int) and not isinstance(row, bool) and row > 0
+    if row_is_valid and event.get("rowStatus") in (None, "ok"):
+        event["rowStatus"] = "ok"
+        event["rowLabel"] = f"第{row}排"
+    else:
+        event["rowNo"] = None
+        event["rowStatus"] = "unverified"
+        event["rowLabel"] = "排号待核对"
     detections = event.get("detections") or {}
     scores = []
     if isinstance(detections, Mapping):
@@ -322,9 +333,14 @@ def _build_report(directory):
     generated_at = datetime.now(TZ).isoformat(timespec="seconds")
     numbered = [e for e in events if e.get("cageNumber") not in (None, "")]
     cages = sorted({str(e["cageNumber"]) for e in numbered})
+    numbered_rows = [e for e in events if e.get("rowStatus") == "ok"]
+    rows = sorted({int(e["rowNo"]) for e in numbered_rows})
     processed = manifest.get("processed", sum(row["processed"] for row in stats.values()))
     summary = {
         "events": len(events),
+        "eventsWithRow": len(numbered_rows),
+        "pendingRows": len(events) - len(numbered_rows),
+        "rows": rows,
         "eventsWithCage": len(numbered),
         "pending": len(events) - len(numbered),
         "manual": sum(e.get("cageNumberSource") == "manual" for e in numbered),
@@ -499,17 +515,18 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
 
     story.append(P("位置清单", h2))
     table_data = [[
-        P("编号", head_center), P("层位与笼号", head), P("取证时间", head),
+        P("编号", head_center), P("排号 / 层位 / 笼号", head), P("取证时间", head),
         P("触发框", head_center), P("最高分", head_center), P("层位说明", head), P("证据页", head_center),
     ]]
     for index, event in enumerate(events, start=1):
         layer_label = str(event.get("layerLabel") or LAYER_LABELS.get(str(event.get("layer")), "—"))
         cage = event.get("cageNumber")
         cage_text = f"{esc(cage)}号笼" if cage not in (None, "") else "待核实"
+        row_text = esc(event.get("rowLabel") or "排号待核对")
         trigger = "、".join(event.get("triggerCameras") or []) or "—"
         table_data.append([
             P(f"{index:03d}", cell_center),
-            P(f"{esc(layer_label)}　{cage_text}", cell),
+            P(f"{row_text}　{esc(layer_label)}　{cage_text}", cell),
             P(esc(fmt_time(event.get("time"))), cell),
             P(str(event.get("boxCount") if event.get("boxCount") is not None else "—"), cell_center),
             P(esc(fmt_score(event.get("maxScore"))), cell_center),
@@ -545,7 +562,8 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
              f"跳过保存 {summary['imagesSkipped']}，断流区间 {sum(summary['streamGaps'].values())} 段，"
              f"笼位同步待重试 {summary['pendingLocations']}。"
              f"多帧确认 {summary['automatic']}，人工确认 {summary['manual']}，编号待核实 {summary['pending']}，"
-             f"位置待核实 {summary['unresolved']}。事件数不代表确认死亡只数。")
+             f"笼位待核实 {summary['unresolved']}。排号已匹配 {summary.get('eventsWithRow', 0)} 条，"
+             f"排号待核对 {summary.get('pendingRows', 0)} 条。事件数不代表确认死亡只数。")
     story.append(P(scope, small))
     story.append(Spacer(1, 4 * mm))
 
@@ -590,7 +608,8 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
         layer_label = str(event.get("layerLabel") or LAYER_LABELS.get(str(event.get("layer")), "—"))
         cage = event.get("cageNumber")
         cage_text = f"{esc(cage)}号笼" if cage not in (None, "") else "待核实"
-        story.append(P(f"#{index:03d}　{esc(layer_label)}　{cage_text}", title))
+        row_text = esc(event.get("rowLabel") or "排号待核对")
+        story.append(P(f"#{index:03d}　{row_text}　{esc(layer_label)}　{cage_text}", title))
         trigger = "、".join(event.get("triggerCameras") or []) or "—"
         method = ("编号待核实" if cage in (None, "") else "人工校正" if event.get("cageNumberSource") == "manual"
                   else "多帧确认" if event.get("confirmation") == "multi_frame" else "历史识别")
@@ -598,6 +617,12 @@ def _write_pdf(payload: Mapping[str, Any], directory: Path, target: Path) -> Non
             method += " · 位置待核实"
         else:
             method += " · 笼位 " + str(event["cageId"])
+        if event.get("rowStatus") == "ok":
+            route = f"{event.get('rowFromCard')}→{event.get('rowToCard')}"
+            step = event.get("rowMissionStepNumber")
+            method += f" · 路段 {route} · 步骤 {step if step is not None else '—'}"
+        else:
+            method += f" · 排号待核对（{event.get('rowReviewReason') or '未匹配到有效底盘状态'}）"
         story.append(P(f"{esc(method)} · 取证 {esc(fmt_time(event.get('time')))} · 触发 {esc(trigger)} · "
                        f"合并命中 {event.get('mergedHits') or 1} 次 · 最高分 {esc(fmt_score(event.get('maxScore')))}",
                        small))

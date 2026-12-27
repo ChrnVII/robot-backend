@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter
+from datetime import datetime, timezone
 import logging
 import math
 import threading
@@ -22,6 +23,7 @@ from app.robot_core.inspection.frames import FrameEvidenceWriter, frame_settings
 from app.robot_core.inspection.cage_evidence import CageEvidenceWriter
 from app.robot_core.inspection.cage_sync import recognize_number as recognize_cage_number
 from app.robot_core.inspection.cage_tracking import History, PassageTracker, nearest_group, layer_group, filter_targets, pair_time
+from app.robot_core.inspection.row_location import RowLocationSampler
 from app.robot_core.inspection.group_evidence import GroupEvidenceWriter, group_settings
 from app.robot_core.inspection.manifest import update_task_manifest, write_task_manifest
 from app.robot_core.inspection.output import InspectionOutput
@@ -324,6 +326,7 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
     own_runtime = runtime is None and pipeline in {'inference', 'frames'}
     #: frames 模式的结果图落盘器；其它模式为 None（图片只走 /media/captures 抓拍）。
     evidence = None
+    row_sampler = RowLocationSampler() if pipeline == 'frames' and cage_mode else None
     # 单元测试的配置可能没有 robot 段；入库只用于 media_assets.robot_id，缺了不该让任务起不来。
     robot_id = str((config.values.get('robot') or {}).get('robot_id') or '')
     if pipeline == 'frames':
@@ -577,7 +580,17 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                                          at=timeline.monotonic_at(frame.pts))
                     times = {cam: f.pts for cam, f in selected.items()}
                     paired = {cam: pair_time(cam, f, calibration) for cam, f in selected.items()}
+                    if cage_camera not in selected:
+                        row_binding = {'rowStatus': 'unverified', 'rowNo': None,
+                                       'rowReviewReason': 'cage_frame_missing'}
+                    elif row_sampler is not None:
+                        captured_at = datetime.fromtimestamp(
+                            timeline.epoch_at(selected[cage_camera].pts), timezone.utc)
+                        row_binding = row_sampler.match(captured_at)
+                    else:
+                        row_binding = {}
                     evidence.record_hit(key, dets, dict(decision, frameTimesMs=times, pairedTimesMs=paired,
+                                        **row_binding,
                                         calibrationId=model_profile.get('calibrationId'),
                                         rawSkewMs=max(times.values()) - min(times.values()),
                                         sourcePtsMs={cam: f.timing.get('src_pts') for cam, f in selected.items()},
@@ -670,6 +683,8 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
                 # 每路一个目录：<任务>/<camera>/video.mkv + inspection.json
                 recorders[key] = InspectionRecorder(camera_video_path(directory, key), [key])
         timeline = Timeline()
+        if row_sampler is not None:
+            row_sampler.start()
         if need_slots:
             slots = {
                 key: InspectionFrameSlot(
@@ -947,6 +962,8 @@ def run(config, *, mode, task_run_id, duration_seconds, headless=True, pipeline=
         if evidence is not None:
             evidence.close()
             status.update(evidence.stats)
+        if row_sampler is not None:
+            row_sampler.close()
         if live_writer is not None:
             live_writer.close()
         for key, kind in list(gaps):

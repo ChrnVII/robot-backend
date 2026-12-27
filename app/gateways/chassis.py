@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -78,28 +79,46 @@ class ChassisClient:
         return value if isinstance(value, dict) else {}
 
     def read_row_sample(self, timeout: float = 0.8) -> dict[str, Any]:
-        """拍照时读一次鸡排号；失败/无法对齐返回 status=unverified（不抛异常）。"""
-        import time as _time
-        requested = _time.time()
+        """读一次带底盘采样时间的鸡排状态；失败/无法对齐返回 unverified。"""
+        requested = datetime.now(timezone.utc)
         try:
             body = self.timed_turn_test(timeout=timeout)
         except Exception as error:  # noqa: BLE001 - 拍照不能因底盘失败阻塞
-            return {"status": "unverified", "rowNo": None, "reason": str(error)[:120], "sampledOffsetMs": None}
+            return {"status": "unverified", "rowNo": None, "reason": str(error)[:120],
+                    "requestedAtUtc": requested.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                    "sampledAtUtc": None, "sampledOffsetMs": None}
         test = body.get("test") if isinstance(body, dict) else None
         test = test if isinstance(test, dict) else {}
         loc = test.get("cameraLocation") if isinstance(test.get("cameraLocation"), dict) else {}
         row = loc.get("rowNo")
         ok = (loc.get("kind") == "aisle" and isinstance(row, int) and not isinstance(row, bool) and row > 0)
+        sampled_text = loc.get("sampledAtUtc")
+        sampled_at = None
+        if isinstance(sampled_text, str):
+            try:
+                sampled_at = datetime.fromisoformat(sampled_text.replace("Z", "+00:00"))
+                if sampled_at.tzinfo is None:
+                    sampled_at = None
+                else:
+                    sampled_at = sampled_at.astimezone(timezone.utc)
+            except ValueError:
+                sampled_at = None
+        requested_text = requested.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        sampled_offset = (sampled_at - requested).total_seconds() * 1000.0 if sampled_at else None
+        if sampled_at is None:
+            ok = False
         return {
             "status": "ok" if ok else "unverified",
             "rowNo": row if ok else None,
+            "reason": None if ok else ("invalid_sample_time" if sampled_at is None else "state_not_aisle"),
             "kind": loc.get("kind"),
             "fromCard": loc.get("fromCard"),
             "toCard": loc.get("toCard"),
             "missionId": test.get("missionId"),
             "missionStepNumber": test.get("missionStepNumber"),
-            "sampledAtUtc": loc.get("sampledAtUtc"),
-            "sampledOffsetMs": round((requested - requested) * 1000.0, 1),
+            "requestedAtUtc": requested_text,
+            "sampledAtUtc": sampled_at.isoformat(timespec="milliseconds").replace("+00:00", "Z") if sampled_at else None,
+            "sampledOffsetMs": round(sampled_offset, 1) if sampled_offset is not None else None,
         }
 
 

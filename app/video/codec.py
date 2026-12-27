@@ -67,6 +67,10 @@ class Timeline:
         """Convert a preview arrival timestamp back to the host monotonic clock."""
         return self._t0_mono + pts_ms / 1000.0
 
+    def epoch_at(self, pts_ms: int) -> float:
+        """Convert a preview arrival timestamp to Unix time using the task anchor."""
+        return self.t0_epoch_ms / 1000.0 + pts_ms / 1000.0
+
 
 def open_options(*, transport: str = "tcp", timeout_us: int = 5_000_000) -> dict[str, str]:
     """低延迟拉流参数（AVFormatContext / RTSP 协议层）。

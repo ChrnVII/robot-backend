@@ -5,9 +5,12 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from app.robot_core.inspection.cage_evidence import CageEvidenceWriter, layer_of
 from app.robot_core.inspection.group_evidence import GroupSaveSettings
+
+pytestmark = pytest.mark.no_database
 
 
 def _image(value):
@@ -128,12 +131,20 @@ class CageEvidenceTest(unittest.TestCase):
         writer.observe("cam02", _image(70), {}, 1)
         writer.observe("cam05", _image(80), {}, 1)
         writer.record_hit("cam01", [{"label": "dead-bottom", "confidence": 0.75}],
-                          {"number": 3, "centerX": 0.5, "score": 0.71}, now=self.now[0])
+                          {"number": 3, "centerX": 0.5, "score": 0.71,
+                           "rowNo": 7, "rowStatus": "ok", "rowReviewReason": None,
+                           "rowCapturedAtUtc": "2026-12-27T10:00:00.000Z",
+                           "rowSampledAtUtc": "2026-12-27T10:00:00.120Z",
+                           "rowSampledOffsetMs": 120}, now=self.now[0])
         writer.close()
         index = json.loads((self.root / "events" / "index.json").read_text(encoding="utf-8"))
         self.assertEqual(len(index), 1)
         self.assertEqual(index[0]["cageNumber"], 3)
         self.assertEqual(index[0]["layer"], "L1")
+        self.assertEqual(index[0]["rowNo"], 7)
+        event = json.loads((self.root / "events" / index[0]["eventId"] / "event.json").read_text(encoding="utf-8"))
+        self.assertEqual(event["rowStatus"], "ok")
+        self.assertEqual(event["rowSampledOffsetMs"], 120)
 
 
 if __name__ == "__main__":

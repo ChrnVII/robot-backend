@@ -6,8 +6,11 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from app.services import inspection_report as report
+
+pytestmark = pytest.mark.no_database
 
 
 def _jpeg_bytes():
@@ -44,6 +47,10 @@ class InspectionReportTest(unittest.TestCase):
             "detections": {"cam01": [{"label": "dead-bottom", "confidence": 0.82, "bbox_xyxy": [1, 2, 3, 4]}]},
             "views": {"lower": "cam01", "upper": "cam02", "cage": "cam05"},
             "cageNumber": 10, "cageNumberSource": "ocr_centered", "mergedHits": 3,
+            "rowNo": 7, "rowStatus": "ok", "rowFromCard": 6, "rowToCard": 1,
+            "rowMissionId": "mission-1", "rowMissionStepNumber": 3,
+            "rowCapturedAtUtc": "2026-12-24T04:01:00.000Z",
+            "rowSampledAtUtc": "2026-12-24T04:01:00.120Z", "rowSampledOffsetMs": 120,
         }, ensure_ascii=False), encoding="utf-8")
         for cam, total, positive in (("cam01", 30, 5), ("cam05", 12, 2)):
             cam_dir = self.task / cam
@@ -65,6 +72,9 @@ class InspectionReportTest(unittest.TestCase):
     def test_build_report_generates_pdf_and_json(self):
         payload = report.build_report(self.task)
         self.assertEqual(payload["summary"]["events"], 1)
+        self.assertEqual(payload["summary"]["eventsWithRow"], 1)
+        self.assertEqual(payload["summary"]["pendingRows"], 0)
+        self.assertEqual(payload["summary"]["rows"], [7])
         self.assertEqual(payload["summary"]["missing"], 1)
         self.assertEqual(payload["summary"]["pending"], 0)
         self.assertEqual(payload["summary"]["byLayer"]["L1"], 1)
@@ -74,6 +84,7 @@ class InspectionReportTest(unittest.TestCase):
         self.assertEqual(payload["cameraStats"]["cam02"]["missing"], 1)
         event = payload["events"][0]
         self.assertEqual(event["boxCount"], 1)
+        self.assertEqual(event["rowLabel"], "第7排")
         self.assertAlmostEqual(event["maxScore"], 0.82, places=2)
         self.assertEqual(event["views"]["upper"], "cam02")
 
@@ -90,6 +101,7 @@ class InspectionReportTest(unittest.TestCase):
         payload = report.build_report(self.task)
         self.assertEqual(str(payload["events"][0]["cageNumber"]), "42")
         self.assertEqual(payload["events"][0]["cageNumberSource"], "manual")
+        self.assertEqual(payload["events"][0]["rowNo"], 7, "人工校正笼号不应覆盖底盘排号")
         self.assertGreater((self.task / "report" / "report.pdf").stat().st_size, 1000)
 
     def test_revision_conflict_and_report_retry(self):

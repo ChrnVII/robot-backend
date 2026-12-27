@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from app.api.endpoints import chassis as proxy
-from app.gateways.chassis import ChassisTransportError
+from app.gateways.chassis import ChassisClient, ChassisTransportError
 
 pytestmark = pytest.mark.no_database
 
@@ -120,3 +121,22 @@ def test_proxy_maps_transport_errors_to_502_and_504(monkeypatch):
     response = asyncio.run(proxy.proxy_chassis("status", _request("GET")))
     assert response.status_code == 504
     assert json.loads(response.body)["error"] == "chassis_timeout"
+
+
+def test_read_row_sample_uses_actual_sample_timestamp(monkeypatch):
+    sampled_at = datetime.now(timezone.utc) + timedelta(milliseconds=500)
+    client = ChassisClient()
+    monkeypatch.setattr(client, "timed_turn_test", lambda timeout: {
+        "test": {
+            "missionId": "mission-1", "missionStepNumber": 2,
+            "cameraLocation": {
+                "kind": "aisle", "rowNo": 7, "fromCard": 6, "toCard": 1,
+                "sampledAtUtc": sampled_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            },
+        },
+    })
+    result = client.read_row_sample()
+    assert result["status"] == "ok"
+    assert result["rowNo"] == 7
+    assert result["sampledAtUtc"].endswith("Z")
+    assert 450 <= result["sampledOffsetMs"] <= 550
