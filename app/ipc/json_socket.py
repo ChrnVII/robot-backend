@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Deque, Dict, Mapping, Union
 
 from app.contracts.errors import ipc_error_code
+from app.common.json_safe import json_safe
 
 logger = logging.getLogger(__name__)
 
@@ -152,7 +153,7 @@ class JsonSocketServer:
             response = {"ok": True, "result": result}
         except Exception as error:  # noqa: BLE001 - 业务与解析错误统一映射稳定错误码
             response = {"ok": False, "error": ipc_error_code(error), "message": str(error)}
-        payload = json.dumps(response, ensure_ascii=False).encode("utf-8") + b"\n"
+        payload = json.dumps(json_safe(response), ensure_ascii=False).encode("utf-8") + b"\n"
         if len(payload) > self.max_response_bytes:
             fallback = json.dumps(
                 {"ok": False, "error": ipc_error_code(ValueError("response too large")),

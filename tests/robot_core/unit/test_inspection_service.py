@@ -55,6 +55,14 @@ def test_stop_waits_for_finalization(config):
     assert service.status('stop')['state'] == 'stopped'
 
 
+def test_stop_is_idempotent_for_orphaned_checkpoint(config):
+    service = InspectionService(config, lambda *_args, **_kwargs: dict(state='running'))
+    service._write_status(dict(task_run_id='orphan', state='running',
+                               diagnostics={("cam05", "sub"): {"frames": (1, 2)}}), force=True)
+    assert service.stop('orphan')['state'] == 'stopped'
+    assert service.stop('orphan')['state'] == 'stopped'
+
+
 def test_failed_task_and_recovery(config):
     def fail(*_, **kwargs):
         raise RuntimeError('model unavailable')

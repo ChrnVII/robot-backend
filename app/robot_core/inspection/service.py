@@ -11,6 +11,7 @@ from app.robot_core.common import new_id
 from app.robot_core.common.config import PlatformConfig
 from app.robot_core.storage.runs import InspectionRunStore
 from app.common.models import capability_profile, default_capability
+from app.common.json_safe import json_safe
 from .selection import camera_config, detection_cameras
 from . import records
 from .paths import camera_journal_path, camera_records_path, data_root, task_directory
@@ -158,9 +159,16 @@ class InspectionService:
         with self._lock:
             if self._active is None or self._active.get("task_run_id") != task_run_id:
                 status = self.status(task_run_id)
-                if status.get("state") in self.TERMINAL_STATES:
+                if status.get("state") in self.TERMINAL_STATES | {"stopping"}:
                     return status
-                raise KeyError("inspection task is not active")
+                # The worker can finish between two clicks. If its active
+                # handle is already gone but a checkpoint remains, close the
+                # orphaned task and make repeated stop requests idempotent.
+                status = dict(status)
+                status["state"] = "stopped"
+                status.setdefault("error", "inspection worker is no longer active")
+                self._write_status(status, force=True)
+                return status
             if self._active.get("state") in self.TERMINAL_STATES:
                 return dict(self._active)
             if self._stop_event is not None:
@@ -312,7 +320,7 @@ class InspectionService:
         task_root = self.output_root / task_run_id
         task_root.mkdir(parents=True, exist_ok=True)
         temporary = task_root / ".status.json.tmp"
-        temporary.write_text(json.dumps(dict(status), ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.write_text(json.dumps(json_safe(status), ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(task_root / "status.json")
         # Keep a recovery checkpoint even when the database write fails. The
         # task fails visibly and restart replays this checkpoint before DB-only runs.

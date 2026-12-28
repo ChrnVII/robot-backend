@@ -56,6 +56,8 @@ async def _handler(request):
         raise ValueError("bad field")
     if operation == "fail":
         raise RuntimeError("boom")
+    if operation == "tuple_keys":
+        return {("cam05", "sub"): {"samples": (1, 2)}}
     raise ValueError("unsupported operation")
 
 
@@ -125,6 +127,22 @@ def test_error_codes_are_stable(tmp_path):
                 with pytest.raises(JsonSocketError) as excinfo:
                     await client.call({"operation": operation})
                 assert excinfo.value.code == expected
+            await client.aclose()
+        finally:
+            await server.close()
+
+    asyncio.run(scenario())
+
+
+def test_nested_tuple_keys_are_safe_on_the_wire(tmp_path):
+    async def scenario():
+        server = JsonSocketServer(tmp_path / "s.sock", _handler)
+        await server.start()
+        try:
+            client = JsonSocketClient(tmp_path / "s.sock")
+            assert await client.call({"operation": "tuple_keys"}) == {
+                "('cam05', 'sub')": {"samples": [1, 2]}
+            }
             await client.aclose()
         finally:
             await server.close()

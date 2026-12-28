@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional, Union
 
 from app.contracts import Channels, EventTopic
+from app.common.json_safe import json_safe
 from app.robot_core.common import new_id, parse_utc, utc_now
 from app.robot_core.contracts import CommandResult, ControlLease, DeviceCommand, DeviceState, Event
 from .db import PostgresConnectionPool, is_postgres_target
@@ -73,7 +74,7 @@ class PlatformStore:
 
     @staticmethod
     def _json(value: Mapping[str, Any]) -> str:
-        return json.dumps(dict(value), ensure_ascii=False, sort_keys=True)
+        return json.dumps(json_safe(value), ensure_ascii=False, sort_keys=True)
 
     @staticmethod
     def _notify(connection, payload: Mapping[str, Any]) -> None:
